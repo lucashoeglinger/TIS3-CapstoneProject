@@ -1,0 +1,43 @@
+\documentclass{fhooe-assignment}
+
+\fhsetup{
+  abbr      = TIS3IL,
+  number    = 1,
+  label     = Capstone Project,
+  course    = Time Series Analysis,
+  title     = Capstone project: Initial pitch,
+  name      = {Moritz Aichinger, Lucas H\"oglinger, Levente L\'aszl\'o Pocsay, Daniel Sander-Gassner},
+  date      = \today,
+}
+
+\begin{document}
+
+\makeassignmenthead   % info box at the top of page 1 (no separate title page)
+
+\section{Dataset}
+We use the dataset \emph{Aktuelle Pegelst\"ande \"Osterreich} (current gauge levels in Austria), published on data.gv.at by the Austrian Federal Ministry of Agriculture, Forestry, Regional Affairs and Water Management (BMLUK). The data originate from the hydrographic services of the Austrian federal states. It is a dynamic dataset: gauge stations deliver new water-level readings continuously, at sub-daily frequency.
+
+\begin{itemize}
+  \item Catalogue entry: through \href{https://www.data.gv.at/datasets/6a67faa7-3ad7-4faf-91e9-17a518d10685}{\texttt{data.gv.at}}
+  \item Programmatic access (OGC API --- Features, layer \texttt{i000501:pegel\_aktuell}):\\
+        \url{https://gis.lfrz.gv.at/api/geodata/i000501/ogc/features/v1}
+  \item Access: free and open, no manual download needed; the data is queried via API.
+\end{itemize}
+
+Because the service provides the current readings of each gauge, we archive them ourselves with a scheduled polling script (starting immediately). This gives us the training history and, at the same time, the ground truth for January 2027 under our own control.
+
+\section{Idea}
+\textbf{Business problem.} In inland-waterway logistics, the water level of the river is the operational bottleneck: it determines the maximum draft of a barge and therefore how much cargo it can load. Low-water surcharges and vessel allocation by shipping companies and port operators are tied to daily water-level thresholds. Throughput and vessel-count statistics of inland ports are mostly published retroactively as monthly or quarterly aggregates, meaning that they are not suitable for short-term planning. A reliable forecast of the daily water level lets the operator or logistics planner decide in advance how to load vessels, allocate capacity and price transports for the coming weeks.
+
+\textbf{KPI.} The daily mean water level (in cm) at the gauge, computed as the average of all readings of a calendar day. The KPI is derived directly from the dataset and can be verified against the real values.
+
+\textbf{Forecast task.} We predict the KPI for every day from 1 January 2027 to 31 January 2027 (31 values).
+
+\section{Submission checklist}
+\begin{itemize}
+  \item \textbf{Free to download:} yes, open data accessible via a public API.
+  \item \textbf{Frequency:} sub-daily readings, aggregated to a daily KPI.
+  \item \textbf{KPI computable and verifiable:} yes, from the gauge readings; the service is updated continuously, so values for January 2027 will be available for verification.
+\end{itemize}
+
+\end{document}
