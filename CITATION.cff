@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this software in a publication, please cite it as follows."
+title: "TIS3-CaptstoneProject"
+authors:
+  - family-names: Aichinger
+    given-names: Moritz
+  - family-names: Höglinger
+    given-names: Lucas
+  - family-names: Pocsay
+    given-names: Levente László
+  - family-names: Sander-Gassner
+    given-names: Daniel
+version: "1.0.0"
+doi: 10.5281/zenodo.XXXXXX
+date-released: "2026-10-22"
+license: "MIT"
+url: "https://github.com/lucashoeglinger/TIS3-CapstoneProject"   
