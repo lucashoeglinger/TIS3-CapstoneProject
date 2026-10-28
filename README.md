@@ -120,11 +120,11 @@ The project is organized into four core directories to keep code modular and rea
 Clone the repository and set up a virtual environment:
 
 ```bash
-git clone https://github.com/your-username/time-series-forecasting.git
-cd time-series-forecasting
+git clone https://github.com/lucashoeglinger/TIS3IL-Capstone-Project
+cd TIS3IL-Capstone-Project
 
 # Install dependencies
-uv sync
+uv sync --frozen
 ```
 
 ### 2. Configuration
