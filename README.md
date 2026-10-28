@@ -141,16 +141,14 @@ python src/pipeline.py --config misc/configs.yaml
 
 ## Team Worksplit & Ownership
 
-To keep responsibilities clean across our 4-person team, ownership is mapped directly to the top-level folders:
+To ensure smooth collaboration, responsibilities across our 4-person team are allocated as follows:
 
-| Directory | Primary Owner | Module Scope |
+| Team Member | Core Focus & Responsibilities | Assigned Repository Scope |
 | :--- | :--- | :--- |
-| `src/` | **Member 1** | Data ingestion scripts, core execution pipeline, and weather integration. |
-| `utils/` | **Levente Lázló Pocsay** | Anomaly detection engine, data cleaning routines, and **AltX** transformations. |
-| `models/` | **Member 3** | Training setup for LightGBM, LSTM, Statsmodels, and the meta-learner stacking layer. |
-| `misc/` | **Member 4** | Configuration files, exploratory analysis notebooks, metrics benchmarking, and docs. |
-
----
+| **Lucas Höglinger** | Neural Models (LSTM), Meta-Learner / Stacking Layer, Configuration Management, Git Setup, Dev/MLOps Pipeline, Software Architecture| `models/neural.py`, `models/meta_learner.py`, `misc/configs.yaml`, repository infrastructure, `misc/architecturediagramm.png`, `src/pipeline.py`|
+| **Moritz Aichinger** | Statistical Modeling (ARIMA / SARIMAX) & Data Visualizations | `models/statistical.py`, `misc/notebooks/`, evaluation charts |
+| **Daniel Sander Gassner** | Classical Machine Learning (LightGBM / XGBoost) & Project Slide Deck | `models/classical_ml.py`, `misc/docs/` (slide deck) |
+| **Levente Lázló Pocsay** | Anomaly Detection, Data Cleaning Routines & Feature Engineering | `utils/altx.py`, `utils/data_cleaning.py`, `src/features.py`, `src/ingestion.py` |
 
 ## 📄 License
 Distributed under the MIT License. See `LICENSE` for more information.
