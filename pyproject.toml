@@ -1,0 +1,25 @@
+[project]
+name = "tis3-capstoneproject"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Lucas", email = "lucas.hoeglinger.m@gmail.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "altx",
+]
+
+[project.scripts]
+tis3-capstoneproject = "tis3_capstoneproject:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+altx = { git = "https://github.com/dcintlab/altx.git" }
