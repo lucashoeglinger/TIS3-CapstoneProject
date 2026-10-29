@@ -108,6 +108,11 @@ The project is organized into four core directories to keep code modular and rea
 │   ├── configs.yaml            # Project parameters and hyperparameter options
 │   └── notebooks/              # Prototyping and exploratory notebooks
 │
+├── scripts/                       # Notebooks, assets, and configs
+│   ├── docs/                   # Documentation (e.g., Pitch document, final slide deck)
+│   └── startup.sh              # Shell script to start home server training
+│ 
+├── Dokerfile                   # Dockerfile for server config management
 ├── Citation.cff                # Citation Requirements
 ├── LICENSE                     # Modified MIT and Common Clause License
 └── README.md                   # Project documentation
@@ -146,8 +151,8 @@ To ensure smooth collaboration, responsibilities across our 4-person team are al
 | Team Member | Core Focus & Responsibilities | Assigned Repository Scope |
 | :--- | :--- | :--- |
 | **Lucas Höglinger** | Neural Models (LSTM), Meta-Learner / Stacking Layer, Configuration Management, Git Setup, Dev/MLOps Pipeline, Software Architecture| `models/neural.py`, `models/meta_learner.py`, `misc/configs.yaml`, repository infrastructure, `misc/architecturediagramm.png`, `src/pipeline.py`|
-| **Moritz Aichinger** | Statistical Modeling (ARIMA / SARIMAX) & Data Visualizations | `models/statistical.py`, `misc/notebooks/`, evaluation charts |
-| **Daniel Sander Gassner** | Classical Machine Learning (LightGBM / XGBoost) & Project Slide Deck | `models/classical_ml.py`, `misc/docs/` (slide deck) |
+| **Moritz Aichinger** | Classical Machine Learning (LightGBm / XGBoost) & Data Visualizations | `models/statistical.py`, `misc/notebooks/`, evaluation charts |
+| **Daniel Sander Gassner** | Statistical Modles (Statsmodels, decomposition, ARIMA, SARIMAX) & Project Slide Deck | `models/classical_ml.py`, `misc/docs/` (slide deck) |
 | **Levente Lázló Pocsay** | Anomaly Detection, Data Cleaning Routines & Feature Engineering | `utils/altx.py`, `utils/data_cleaning.py`, `src/features.py`, `src/ingestion.py` |
 
 ## 📄 License

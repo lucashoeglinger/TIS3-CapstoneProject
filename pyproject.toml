@@ -22,4 +22,4 @@ build-backend = "uv_build"
 package = false
 
 [tool.uv.sources]
-altx = { git = "https://github.com/dcintlab/altx.git" }
+altx = { git = "https://github.com/halmosb/altx.git" }
