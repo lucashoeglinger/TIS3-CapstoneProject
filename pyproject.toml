@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "altx",
+    "tis3il-ws25-project",
 ]
 
 [project.scripts]
@@ -23,3 +24,4 @@ package = false
 
 [tool.uv.sources]
 altx = { git = "https://github.com/halmosb/altx.git" }
+tis3il-ws25-project = { git = "https://github.com/lucashoeglinger/TIS3IL-WS25-Project.git" }
