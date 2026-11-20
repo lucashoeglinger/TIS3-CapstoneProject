@@ -1,0 +1,48 @@
+project:
+  name: "hydro-forecasting"
+  seed: 42
+  target_column: "water_level_m"
+  # Defaults to local paths, overridden automatically in Docker/server via env vars
+  data_dir: ${DATA_DIR:./data}
+  output_dir: ${OUTPUT_DIR:./outputs}
+
+ingestion:
+  station_ids: ["ST-101", "ST-104", "ST-209"]
+  frequency: "1H" # 1H = 1 hour
+
+preprocessing:
+  max_gap_hours: 6
+  outlier_z_threshold: 3.5
+  altx:
+    enabled: true
+    adaptive_window: 24
+    law_exponent: 1.5
+
+features:
+  lags: [1, 2, 3, 6, 12, 24]
+  rolling_windows: [6, 24, 72]
+  cyclical_time_encoding: true
+
+models:
+  classical_ml:
+    enabled: true
+    n_estimators: 500
+    learning_rate: 0.03
+    max_depth: 6
+  neural:
+    enabled: true
+    hidden_dim: 64
+    num_layers: 2
+    epochs: ${LSTM_EPOCHS:50}       # Easy override for quick local runs vs server
+    batch_size: ${BATCH_SIZE:32}
+  statistical:
+    enabled: false
+    order: [2, 1, 2]
+    seasonal_order: [1, 1, 1, 24]
+  meta_learner:
+    strategy: "stacking"
+    alpha: 1.0
+
+evaluation:
+  metrics: ["mae", "rmse", "mape", "wmape"]
+  cv_splits: 5
