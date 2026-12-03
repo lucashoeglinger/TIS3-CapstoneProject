@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "altx",
+    "geopandas>=1.2.1",
     "tis3il-ws25-project",
 ]
 
