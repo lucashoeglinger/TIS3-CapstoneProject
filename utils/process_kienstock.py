@@ -29,7 +29,7 @@ import pandas as pd
 # Config
 # ----------------------------------------------------------------------------
 RAW_DEFAULT = Path("kienstock_daily.parquet")
-OUT_DEFAULT = Path("processed")
+OUT_DEFAULT = Path("data/processed")
 
 LEVEL_RANGE_CM = (0.0, 1500.0)   # physically plausible gauge readings at Kienstock
 MAX_GAP_DAYS = 3                 # interpolate gaps up to this length, leave longer ones NaN
