@@ -14,15 +14,20 @@ ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
 ENV UV_COMPILE_BYTECODE=1
 ENV UV_NO_PROGRESS=1
 
-RUN mkdir -p /var/run/sshd
-RUN mkdir /workspace
+RUN uv venv /.venv && \
+    uv pip install --python /.venv/bin/python jupyterlab ipykernel
 
-#Bake Jupyter Notebooks into Dockerfile
-COPY misc/notebooks/<your_notebook>.ipynb /workspace/notebooks/<your_notebook>.ipynb
+RUN mkdir -p /var/run/sshd /workspace /opt/notebooks
+
+COPY misc/notebooks/ /opt/notebooks/
+
 COPY scripts/runpod-startup.sh /workspace/setup.sh
 RUN sed -i 's/\r$//' /workspace/setup.sh && chmod +x /workspace/setup.sh
 
 WORKDIR /workspace
+
+
+EXPOSE 8888
 
 ENTRYPOINT ["/workspace/setup.sh"]
 CMD ["bash"]
