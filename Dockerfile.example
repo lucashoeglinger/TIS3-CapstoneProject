@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1
+FROM nvidia/cuda:13.0.0-devel-ubuntu24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*   
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+ENV PATH="/.venv/bin:$PATH"
+ENV CUDA_HOME="/usr/local/cuda"
+ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+ENV UV_COMPILE_BYTECODE=1
+ENV UV_NO_PROGRESS=1
+
+RUN uv venv /.venv && \
+    uv pip install --python /.venv/bin/python jupyterlab ipykernel
+
+RUN mkdir -p /var/run/sshd /workspace /opt/notebooks
+
+COPY misc/notebooks/ /opt/notebooks/
+
+COPY scripts/runpod-startup.sh /workspace/setup.sh
+RUN sed -i 's/\r$//' /workspace/setup.sh && chmod +x /workspace/setup.sh
+
+WORKDIR /workspace
+
+
+EXPOSE 8888
+
+ENTRYPOINT ["/workspace/setup.sh"]
+CMD ["bash"]

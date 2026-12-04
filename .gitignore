@@ -8,3 +8,7 @@
 
 # Uv stuff
 .venv/
+
+#Docker
+Dockerfile.*
+!Dockerfile.example
