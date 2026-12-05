@@ -12,3 +12,8 @@
 #Docker
 Dockerfile.*
 !Dockerfile.example
+
+#pytest
+.pytest_cache
+__pycache__/
+*.py[cod]   
