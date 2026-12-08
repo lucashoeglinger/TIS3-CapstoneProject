@@ -11,6 +11,7 @@ dependencies = [
     "altx",
     "geopandas>=1.2.1",
     "missingno>=0.5.2",
+    "pytest>=9.2.0",
     "tis3il-ws25-project",
 ]
 
@@ -27,3 +28,7 @@ package = false
 [tool.uv.sources]
 altx = { git = "https://github.com/halmosb/altx.git" }
 tis3il-ws25-project = { git = "https://github.com/lucashoeglinger/TIS3IL-WS25-Project.git" }
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests/"]
