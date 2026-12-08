@@ -27,6 +27,31 @@ def test_valid_pair_inner_join():
     assert list(yt_v) == [2.0]
     assert list(yp_v) == [3.0]
 
+
+# --- mae / bias: basic arithmetic ---
+
+def test_mae_basic():
+    yt = s([-10.0, 0.0, 10.0])
+    yp = s([-8.0, 2.0, 6.0])  # errors: +2, +2, -4 -> mae = 8/3
+    assert mae(yt, yp) == pytest.approx(8.0 / 3.0)
+
+
+# --- negative water levels (gauge datum < 0 cm) ---
+
+def test_flood_peak_negative_levels():
+    yt = s([-30.0, -10.0, -25.0])
+    yp = s([-28.0, -8.0, -20.0])  # true_max = -10, pred_max = -8 -> +20%
+    result = flood_peak_error(yt, yp)
+    assert result["peak_err_cm"] == 2.0
+    assert result["peak_err_pct"] == 20.0
+
+
+def test_wmape_mixed_positive_and_negative():
+    # Ensures denominator sums |y_true| (20 + 20 = 40) rather than cancelling to 0
+    yt = s([-20.0, 20.0])
+    yp = s([-18.0, 22.0])  # total abs error = 4 -> 4 / 40 * 100 = 10%
+    assert wmape(yt, yp) == 10.0
+
 # --- nse: guards ---
 
 def test_nse_perfect():
