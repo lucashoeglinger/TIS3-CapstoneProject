@@ -81,8 +81,13 @@ def to_daily(s: pd.Series) -> pd.Series:
     return s.groupby(s.index.normalize()).mean().rename_axis("date").rename(s.name)
 
 
-def empty_daily() -> pd.DataFrame:
-    return pd.DataFrame(index=pd.DatetimeIndex([], name="date"))
+def write_parquet_atomic(df: pd.DataFrame, path: Path, **kwargs) -> None:
+    """Write to <path>.tmp, then rename over <path>: a crash mid-write never
+    leaves a half-written or deleted file behind."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_parquet(tmp, compression="zstd", **kwargs)
+    tmp.replace(path)
 
 
 # ----------------------------------------------------------------------------
@@ -91,16 +96,29 @@ def empty_daily() -> pd.DataFrame:
 _ROW = re.compile(r"^\s*(\d{2}\.\d{2}\.\d{4})(?:\s+(\d{2}:\d{2}:\d{2}))?\s*;\s*([^;]*)")
 
 
+def _pick_member(names: list[str]) -> str:
+    """The data file inside a zip: no folder entries, a .csv (else a .txt).
+    Folders or a readme next to it are ignored; if it is still ambiguous, fail loudly."""
+    files = [n for n in names if not n.endswith("/")]
+    for ext in (".csv", ".txt"):
+        hits = [n for n in files if n.lower().endswith(ext)]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise ValueError(f"Several {ext} files in the zip, cannot tell which is the data: {hits}")
+    raise ValueError(f"No .csv/.txt file in the zip. Members: {names}")
+
+
 def parse_ehyd(raw: bytes, column: str) -> tuple[list[str], pd.Series]:
     """Parse an eHYD export. Rows look like 'dd.mm.yyyy HH:MM:SS;123,4;'.
     Everything before the first data row is returned as header lines."""
     if raw[:2] == b"PK":  # sometimes delivered as a zip
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            raw = z.read(z.namelist()[0])
+            raw = z.read(_pick_member(z.namelist()))
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        text = raw.decode("cp1252")
+        text = raw.decode("cp1252")  # eHYD files are usually Windows-1252
 
     lines = text.splitlines()
     # Real measurements start after the "Werte:" line. The header also contains a
@@ -118,6 +136,8 @@ def parse_ehyd(raw: bytes, column: str) -> tuple[list[str], pd.Series]:
     if marker is None:
         warnings.warn("eHYD file: no 'Werte:' marker found; header rows may have been read as data.")
 
+    if not stamps:
+        raise ValueError("eHYD file contains no data rows (wrong file, or a readme instead of data?)")
     index = pd.to_datetime(stamps, format="%d.%m.%Y %H:%M:%S")
     # gap markers such as "Lücke" become NaN
     s = pd.Series(pd.to_numeric(values, errors="coerce"), index=index, name=column)
@@ -137,7 +157,7 @@ def load_ehyd(force: bool = False) -> pd.DataFrame:
         cols[column] = to_daily(s)
         print(f"eHYD file={file_id} -> {column}: {len(cols[column])} days, "
               f"{cols[column].index.min().date()} .. {cols[column].index.max().date()}")
-    return pd.DataFrame(cols) if cols else empty_daily()
+    return pd.DataFrame(cols)
 
 
 # ----------------------------------------------------------------------------
@@ -146,7 +166,7 @@ def load_ehyd(force: bool = False) -> pd.DataFrame:
 def parse_danubealert(payload: dict) -> pd.DataFrame:
     df = pd.DataFrame(payload.get("data", []))
     if df.empty:
-        return empty_daily()
+        return pd.DataFrame()
     # timestamps are labelled 00:00Z per day: keep the UTC calendar date as is
     ts = pd.to_datetime(df["observed_at"], utc=True).dt.tz_localize(None)
     s = pd.Series(pd.to_numeric(df["level_cm"], errors="coerce").to_numpy(),
@@ -192,18 +212,17 @@ def collect_snapshot() -> None:
     if new.empty:
         print("Snapshot: no current value for this station.")
         return
-    CLEAN.mkdir(parents=True, exist_ok=True)
     old = pd.read_parquet(SNAPSHOTS) if SNAPSHOTS.exists() else new.iloc[0:0]
     allrows = (pd.concat([old, new], ignore_index=True)
                .drop_duplicates(["ts_utc", "column"], keep="last")
                .sort_values("ts_utc"))
-    allrows.to_parquet(SNAPSHOTS, index=False, compression="zstd")
+    write_parquet_atomic(allrows, SNAPSHOTS, index=False)
     print(f"Snapshot stored: {new.to_dict('records')} ({len(allrows)} rows in store)")
 
 
 def snapshots_daily() -> pd.DataFrame:
     if not SNAPSHOTS.exists():
-        return empty_daily()
+        return pd.DataFrame()
     snap = pd.read_parquet(SNAPSHOTS)
     snap["date"] = snap["ts_utc"].dt.tz_convert(TZ).dt.tz_localize(None).dt.normalize()
     return (snap.pivot_table(index="date", columns="column", values="value", aggfunc="mean")
@@ -258,10 +277,7 @@ def build() -> pd.DataFrame:
     today = pd.Timestamp.now(tz=TZ).tz_localize(None).normalize()
     daily["provisional"] = daily.index >= today  # today's mean is still incomplete
 
-    CLEAN.mkdir(parents=True, exist_ok=True)
-    tmp = DAILY.with_name(DAILY.name + ".tmp")
-    daily.to_parquet(tmp, compression="zstd")
-    tmp.replace(DAILY)  # atomic: readers never see a half-written file
+    write_parquet_atomic(daily, DAILY)
 
     print(f"\n{DAILY}: {len(daily)} days, {daily.index.min().date()} .. {daily.index.max().date()}")
     print(daily[COLUMNS].notna().sum().rename("non-missing days").to_string())
