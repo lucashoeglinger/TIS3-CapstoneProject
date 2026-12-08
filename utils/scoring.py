@@ -212,7 +212,7 @@ def flood_peak_error(y_true: pd.Series, y_pred: pd.Series) -> dict[str, float]:
     true_max = float(yt.max())
     pred_max = float(yp.max())
     err_cm = pred_max - true_max
-    err_pct = (err_cm / true_max * 100.0) if true_max != 0.0 else np.nan
+    err_pct = (err_cm / abs(true_max) * 100.0) if true_max != 0.0 else np.nan
 
     lag_days = np.nan
     if isinstance(yt.index, pd.DatetimeIndex):
