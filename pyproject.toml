@@ -12,7 +12,9 @@ dependencies = [
     "autoencoder-baseline",
     "geopandas>=1.2.1",
     "missingno>=0.5.2",
+    "optuna",
     "pytest>=9.2.0",
+    "scikit-learn",
     "tis3il-ws25-project",
 ]
 
