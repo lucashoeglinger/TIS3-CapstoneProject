@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import load_kienstock as lk
+import utils.load_kienstock as lk
 
 # ----------------------------------------------------------------------------
 # Helpers
