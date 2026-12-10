@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "altx",
+    "autoencoder-baseline",
     "geopandas>=1.2.1",
     "missingno>=0.5.2",
     "pytest>=9.2.0",
