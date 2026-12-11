@@ -280,7 +280,7 @@ def test_parse_noe_finds_tagesmittel_by_name_and_parses_values():
 
 
 def test_parse_noe_falls_back_to_cp1252():
-    raw_cp1252 = NOE_CSV.replace("﻿", "").encode("cp1252")
+    raw_cp1252 = NOE_CSV.encode("cp1252")
     with pytest.raises(UnicodeDecodeError):
         raw_cp1252.decode("utf-8-sig")
     df = lk.parse_noe(raw_cp1252)
