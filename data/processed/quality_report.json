@@ -1,7 +1,7 @@
 {
   "first_date": "1976-01-01",
-  "last_date": "2026-12-04",
-  "rows": 18601,
+  "last_date": "2026-12-11",
+  "rows": 18608,
   "calendar_days_missing": 0,
   "level_nan": 8,
   "level_nan_dates": [
@@ -20,13 +20,13 @@
   "level_max_cm": 1078.0,
   "jumps_over_150cm": 128,
   "provisional_dates": [
-    "2026-12-04"
+    "2026-12-11"
   ],
   "level_sources": {
     "danubealert": {
       "first": "2024-01-01",
-      "last": "2026-12-04",
-      "n": 1061
+      "last": "2026-12-11",
+      "n": 1068
     },
     "ehyd": {
       "first": "1976-01-01",
@@ -34,20 +34,31 @@
       "n": 17532
     }
   },
-  "flow_m3s": 2,
+  "flow_m3s": 17877,
   "clean": {
-    "last_final_date": "2026-12-03",
+    "last_final_date": "2026-12-10",
     "imputed_days": 8,
+    "masked_out_of_range_days": 0,
     "level_nan_after_clean": 1,
-    "climatology_period": [
+    "max_gap_days": 3
+  },
+  "climatology": {
+    "period": [
       "1976-01-01",
       "2023-12-31"
     ],
-    "max_gap_days": 3
+    "min_obs_per_bin": 48,
+    "max_obs_per_bin": 48
   },
   "january_table": {
+    "target_year": 2027,
+    "issue_date": "2026-12-10",
     "rows": 51,
-    "forecast_row_year": 2027,
-    "horizon_days_at_forecast_row": 29
+    "status_counts": {
+      "complete": 50,
+      "pending": 1
+    },
+    "horizon_days_at_forecast_row": 22,
+    "max_missing_days_allowed": 0
   }
 }
