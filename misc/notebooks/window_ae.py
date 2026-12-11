@@ -25,15 +25,20 @@ from torch import nn
 from sklearn.metrics import average_precision_score, f1_score
 
 
-# ----------------------------------------------------------------------------
+# =============================================================================
 # 1. Data: split, scale, window
-# ----------------------------------------------------------------------------
+# =============================================================================
 @dataclass
 class Split:
     """One chronological part of the series (scaled)."""
-    y: np.ndarray            # (N,) scaled values, NaN where missing
+    y: np.ndarray            # (N,) the scaled series (level_cm), NaN where missing - NOT a target/label
     t: pd.DatetimeIndex      # (N,) dates
     is_anomaly: np.ndarray   # (N,) bool; all False for real data, filled for injected data
+
+    @property
+    def values(self) -> np.ndarray:
+        """The scaled water-level series itself (alias of `y`; there is no target column)."""
+        return self.y
 
 
 def make_splits(series: pd.Series, train_end: str, val_end: str):
@@ -71,9 +76,9 @@ def make_windows(y: np.ndarray, w: int, stride: int = 1):
     return wins[ok].astype(np.float32), starts[ok]
 
 
-# ----------------------------------------------------------------------------
+# =============================================================================
 # 2. Synthetic anomalies (only used to *evaluate* during the search)
-# ----------------------------------------------------------------------------
+# =============================================================================
 def inject_anomalies(split: Split, sigma_diff: float, n_events: int = 40, seed: int = 0) -> Split:
     """Return a copy of `split` with synthetic anomalies and a matching is_anomaly mask.
 
@@ -108,9 +113,9 @@ def inject_anomalies(split: Split, sigma_diff: float, n_events: int = 40, seed: 
     return Split(y=y, t=split.t, is_anomaly=mask)
 
 
-# ----------------------------------------------------------------------------
+# =============================================================================
 # 3. Model
-# ----------------------------------------------------------------------------
+# =============================================================================
 class WindowAE(nn.Module):
     """Plain MLP autoencoder: W -> hidden -> latent -> hidden -> W."""
 
@@ -214,9 +219,9 @@ def fit_window_autoencoder(train: Split, val: Split, *, w=30, hidden=64, latent=
     return FittedAE(model=model.eval(), w=w, device=device, history=hist)
 
 
-# ----------------------------------------------------------------------------
+# =============================================================================
 # 4. Scoring: per-day anomaly score
-# ----------------------------------------------------------------------------
+# =============================================================================
 @torch.no_grad()
 def score_series(fitted: FittedAE, y: np.ndarray) -> np.ndarray:
     """Per-day anomaly score (N,), NaN where no complete window covers the day.
@@ -262,9 +267,9 @@ def predict(fitted: FittedAE, split: Split):
     return s, np.nan_to_num(s, nan=-np.inf) > fitted.threshold
 
 
-# ----------------------------------------------------------------------------
+# =============================================================================
 # 5. Hyper-parameter search (Optuna)
-# ----------------------------------------------------------------------------
+# =============================================================================
 @dataclass
 class SearchResult:
     study: object
@@ -340,9 +345,9 @@ def print_leaderboard(search: SearchResult, title: str = "Window autoencoder", t
     print("F1 per percentile (best model):", {k: round(v, 3) for k, v in search.percentile_f1.items()})
 
 
-# ----------------------------------------------------------------------------
+# =============================================================================
 # 6. Evaluation on synthetic anomalies + glue towards ALTx
-# ----------------------------------------------------------------------------
+# =============================================================================
 def evaluate_on_injected(fitted: FittedAE, split: Split, sigma_diff: float,
                          n_events: int = 40, seed: int = 123) -> dict:
     """Sanity check on a split with fresh synthetic anomalies (e.g. test)."""
