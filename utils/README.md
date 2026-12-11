@@ -8,5 +8,5 @@ This folder contains the codes used during data processing.
 Usage (from repository root):
 ~~~bash
 uv run utils/load_kienstock.py build
-uv run utils/process_kienstock.py build --raw data/clean/kienstock_daily.parquet
+uv run python utils/process_kienstock.py build --raw data/clean/kienstock_daily.parquet --out data/processed/
 ~~~
