@@ -33,6 +33,10 @@ Usage
     # Show all options
     uv run python anomaly_autoencoder.py --help
 
+    # From a Jupyter notebook (file next to the notebook)
+    from anomaly_autoencoder import main
+    result, events = main(["--epochs", "50", "--quantile", "0.99"])
+
 Output
 ------
     - Parquet file with one row per day: the original values, the
@@ -48,9 +52,6 @@ import argparse
 from dataclasses import dataclass
 from pathlib import Path
 
-import matplotlib
-
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -79,7 +80,7 @@ class Config:
     feature_columns: tuple = ("level_cm", "flow_m3s")
 
 
-def parse_args() -> Config:
+def parse_args(argv: list[str] | None = None) -> Config:
     parser = argparse.ArgumentParser(
         description="Autoencoder anomaly detection for Kienstock level and flow."
     )
@@ -105,7 +106,7 @@ def parse_args() -> Config:
         help="anomalous days at most this far apart are merged into one event",
     )
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     return Config(
         input_path=args.input,
@@ -356,8 +357,8 @@ def plot_result(result: pd.DataFrame, threshold: float, path: str) -> None:
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-def main() -> None:
-    config = parse_args()
+def main(argv: list[str] | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    config = parse_args(argv)
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
     device = get_device()
@@ -397,6 +398,7 @@ def main() -> None:
     result.to_parquet(config.output_path)
     plot_result(result, threshold, config.plot_path)
     print(f"\nsaved: {config.output_path}\nsaved: {config.plot_path}")
+    return result, events
 
 
 if __name__ == "__main__":
