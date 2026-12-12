@@ -3631,7 +3631,9 @@ dependencies = [
     { name = "altx" },
     { name = "geopandas" },
     { name = "missingno" },
+    { name = "optuna" },
     { name = "pytest" },
+    { name = "scikit-learn" },
     { name = "tis3il-ws25-project" },
 ]
 
@@ -3640,7 +3642,9 @@ requires-dist = [
     { name = "altx", git = "https://github.com/halmosb/altx.git" },
     { name = "geopandas", specifier = ">=1.2.1" },
     { name = "missingno", specifier = ">=0.5.2" },
+    { name = "optuna" },
     { name = "pytest", specifier = ">=9.2.0" },
+    { name = "scikit-learn" },
     { name = "tis3il-ws25-project", git = "https://github.com/lucashoeglinger/TIS3IL-WS25-Project.git" },
 ]
 
