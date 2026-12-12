@@ -29,6 +29,23 @@ Werte:
 03.01.2023 00:00:00;Lücke;
 """
 
+EHYD_FLOW_TEXT = """\
+Messstelle: Kienstock
+HZB-Nummer: 207357
+Einheit: m³/s
+Werte:
+01.01.2023 00:00:00;1000,0;
+02.01.2023 00:00:00;1100,0;
+"""
+
+NOE_CSV = """\
+Zeitreihenname;Tagesminimum;Tagesmittel;Tagesmaximum
+Einheit;m³/s;m³/s;m³/s
+Datum;Wert;Wert;Wert
+2024-01-01 00:00:00;800;950,5;1100
+2024-01-02;900;1050;1200
+"""
+
 
 class FakeResponse:
     def __init__(self, *, content: bytes = b"", payload: dict | None = None):
@@ -85,7 +102,7 @@ def test_write_parquet_atomic_failed_write_keeps_old_file(tmp_path):
 
 
 # ----------------------------------------------------------------------------
-# Source 1: eHYD parsing
+# Source 1: eHYD parsing & header checks
 # ----------------------------------------------------------------------------
 def test_parse_ehyd_splits_header_and_data():
     header, s = lk.parse_ehyd(EHYD_TEXT.encode("utf-8"), "level_cm")
@@ -163,30 +180,49 @@ def test_pick_member_ambiguous_or_missing_fails_loudly():
         lk._pick_member(["image.png", "folder/"])
 
 
+def test_check_ehyd_header_accepts_matching_unit():
+    lk.check_ehyd_header(["Einheit: cm"], "level_cm", 2)
+    lk.check_ehyd_header(["Einheit: m³/s"], "flow_m3s", 5)
+
+
+def test_check_ehyd_header_raises_on_conflicting_unit():
+    with pytest.raises(ValueError, match="does not look like 'flow_m3s'"):
+        lk.check_ehyd_header(["Einheit: cm"], "flow_m3s", 5)
+    with pytest.raises(ValueError, match="does not look like 'level_cm'"):
+        lk.check_ehyd_header(["Einheit: m3/s"], "level_cm", 2)
+
+
+def test_check_ehyd_header_warns_when_unit_missing():
+    with pytest.warns(UserWarning, match="could not confirm the unit"):
+        lk.check_ehyd_header(["Messstelle: Kienstock"], "level_cm", 2)
+
+
 # ----------------------------------------------------------------------------
 # Source 1: eHYD download + cache
 # ----------------------------------------------------------------------------
-def test_load_ehyd_caches_raw_download(tmp_path, monkeypatch, capsys):
+def test_load_ehyd_loads_both_files_and_caches(tmp_path, monkeypatch):
     calls = []
 
     def fake_get(url, **params):
         calls.append((url, params))
-        return FakeResponse(content=EHYD_TEXT.encode("utf-8"))
+        body = EHYD_TEXT if params["file"] == 2 else EHYD_FLOW_TEXT
+        return FakeResponse(content=body.encode("cp1252"))
 
     monkeypatch.setattr(lk, "RAW", tmp_path / "raw")
     monkeypatch.setattr(lk, "get", fake_get)
 
     df = lk.load_ehyd()
-    assert len(calls) == 1
-    assert calls[0][1] == {"id": lk.HZB, "file": 2}
+    assert len(calls) == 2
+    assert {c[1]["file"] for c in calls} == {2, 5}
     # 2023-01-01 has two readings (250.5, 251.5) -> daily mean 251.0
     assert df.loc["2023-01-01", "level_cm"] == 251.0
+    assert df.loc["2023-01-01", "flow_m3s"] == 1000.0
     assert df.index.name == "date"
 
     lk.load_ehyd()
-    assert len(calls) == 1          # second call: served from the cache
+    assert len(calls) == 2          # second call: served from cache
     lk.load_ehyd(force=True)
-    assert len(calls) == 2          # force=True: downloads again
+    assert len(calls) == 4          # force=True: downloads both files again
 
 
 # ----------------------------------------------------------------------------
@@ -230,7 +266,57 @@ def test_load_danubealert_request_and_raw_dump(tmp_path, monkeypatch):
 
 
 # ----------------------------------------------------------------------------
-# Source 3: OGC snapshot
+# Source 3: NOE CSV
+# ----------------------------------------------------------------------------
+def test_parse_noe_finds_tagesmittel_by_name_and_parses_values():
+    df = lk.parse_noe(NOE_CSV.encode("utf-8-sig"))
+    assert list(df.columns) == ["flow_m3s"]
+    assert df.index.name == "date"
+    assert df["flow_m3s"].to_dict() == {
+        pd.Timestamp("2024-01-01"): 950.5,
+        pd.Timestamp("2024-01-02"): 1050.0,
+    }
+
+
+def test_parse_noe_falls_back_to_cp1252():
+    raw_cp1252 = NOE_CSV.encode("cp1252")
+    with pytest.raises(UnicodeDecodeError):
+        raw_cp1252.decode("utf-8-sig")
+    df = lk.parse_noe(raw_cp1252)
+    assert len(df) == 2
+
+
+def test_parse_noe_rejects_unexpected_unit():
+    bad_unit = NOE_CSV.replace("m³/s", "cm").encode("utf-8")
+    with pytest.raises(ValueError, match="unexpected unit"):
+        lk.parse_noe(bad_unit)
+
+
+def test_parse_noe_missing_column_or_rows_raises():
+    with pytest.raises(ValueError, match="Tagesmittel"):
+        lk.parse_noe(b"Zeitreihenname;Tagesminimum\n2024-01-01;100\n")
+    with pytest.raises(ValueError, match="no data rows"):
+        lk.parse_noe(b"Zeitreihenname;Tagesmittel\nEinheit;m3/s\n")
+
+
+def test_load_noe_downloads_and_writes_raw_file(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_get(url, **params):
+        seen["url"] = url
+        return FakeResponse(content=NOE_CSV.encode("utf-8"))
+
+    monkeypatch.setattr(lk, "RAW", tmp_path / "raw")
+    monkeypatch.setattr(lk, "get", fake_get)
+
+    df = lk.load_noe()
+    assert seen["url"] == lk.NOE_URL
+    assert (tmp_path / "raw" / f"noe_{lk.HZB}_durchfluss.csv").exists()
+    assert len(df) == 2
+
+
+# ----------------------------------------------------------------------------
+# Source 4: OGC snapshot
 # ----------------------------------------------------------------------------
 def test_parse_snapshot_maps_parameters_and_normalises_units():
     payload = ogc_payload(
@@ -332,15 +418,18 @@ D = pd.to_datetime
 def test_merge_by_priority_takes_first_available_and_records_source():
     ehyd = pd.DataFrame({"level_cm": [100.0, np.nan]}, index=D(["2023-12-30", "2023-12-31"]))
     danube = pd.DataFrame({"level_cm": [999.0, 200.0, 210.0]}, index=D(["2023-12-30", "2023-12-31", "2024-01-01"]))
+    noe = pd.DataFrame({"flow_m3s": [1300.0]}, index=D(["2023-12-31"]))
     snap = pd.DataFrame({"level_cm": [555.0], "flow_m3s": [1500.0]}, index=D(["2024-01-01"]))
 
-    out = lk.merge_by_priority([("ehyd", ehyd), ("danubealert", danube), ("ogc_snapshot", snap)],
-                               ["level_cm", "flow_m3s"])
+    out = lk.merge_by_priority(
+        [("ehyd", ehyd), ("danubealert", danube), ("noe_csv", noe), ("ogc_snapshot", snap)],
+        ["level_cm", "flow_m3s"],
+    )
 
     assert out["level_cm"].tolist() == [100.0, 200.0, 210.0]       # eHYD wins on the 30th, gap filled by DanubeAlert
     assert out["level_cm_src"].tolist() == ["ehyd", "danubealert", "danubealert"]
-    # flow exists in the snapshot source only; the other sources lack the column entirely
-    assert out["flow_m3s"].isna().tolist() == [True, True, False]
+    assert out["flow_m3s"].isna().tolist() == [True, False, False]
+    assert out["flow_m3s_src"].iloc[1] == "noe_csv"
     assert out["flow_m3s_src"].iloc[2] == "ogc_snapshot"
     assert pd.isna(out["flow_m3s_src"].iloc[0])
     assert out.index.is_monotonic_increasing and out.index.name == "date"
@@ -351,8 +440,9 @@ def test_seam_report_reports_difference_on_overlap(capsys):
     danube = pd.DataFrame({"level_cm": [112.0, 130.0]}, index=D(["2023-12-31", "2024-01-01"]))
     lk.seam_report(ehyd, danube)
     out = capsys.readouterr().out
-    assert "1 overlapping days" in out
-    assert "+2.0 cm" in out
+    assert "Seam check (level_cm, eHYD vs DanubeAlert) on 1 overlapping days" in out
+    assert "mean diff +2.0" in out
+    assert "max |diff| 2" in out
 
 
 def test_seam_report_warns_when_sources_do_not_overlap(capsys):
@@ -368,7 +458,7 @@ def test_seam_report_silent_if_column_missing(capsys):
 
 
 # ----------------------------------------------------------------------------
-# End to end: build() with all three sources faked at the HTTP layer
+# End to end: build() with all four sources faked at the HTTP layer
 # ----------------------------------------------------------------------------
 def test_build_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(lk, "RAW", tmp_path / "raw")
@@ -376,17 +466,22 @@ def test_build_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(lk, "DAILY", tmp_path / "clean" / "kienstock_daily.parquet")
 
     now_utc = pd.Timestamp.now(tz="UTC")
-    ehyd_text = "Werte:\n30.12.2023 00:00:00;300,0;\n31.12.2023 00:00:00;310,0;\n"
+    ehyd_level = "Einheit: cm\nWerte:\n30.12.2023 00:00:00;300,0;\n31.12.2023 00:00:00;310,0;\n"
+    ehyd_flow = "Einheit: m³/s\nWerte:\n30.12.2023 00:00:00;1200,0;\n31.12.2023 00:00:00;1250,0;\n"
     danube = {"data": [{"observed_at": "2023-12-31T00:00:00Z", "level_cm": 312},    # overlaps with eHYD
                        {"observed_at": "2024-01-01T00:00:00Z", "level_cm": 320}]}
+    noe = "Zeitreihenname;Tagesmittel\nEinheit;m³/s\n2023-12-31;1255\n2024-01-01;1400\n"
     ogc = ogc_payload(ogc_feature(wert=400.0, ts=now_utc.isoformat()),
                       ogc_feature(parameter="Q", wert=1500.0, unit="m³/s", ts=now_utc.isoformat()))
 
     def fake_get(url, **params):
         if url == lk.EHYD_URL:
-            return FakeResponse(content=ehyd_text.encode())
+            body = ehyd_level if params["file"] == 2 else ehyd_flow
+            return FakeResponse(content=body.encode("cp1252"))
         if url == lk.DANUBEALERT_URL:
             return FakeResponse(content=b"{}", payload=danube)
+        if url == lk.NOE_URL:
+            return FakeResponse(content=noe.encode("utf-8"))
         if url == lk.OGC_ITEMS:
             return FakeResponse(payload=ogc)
         raise AssertionError(f"unexpected URL {url}")
@@ -402,17 +497,24 @@ def test_build_end_to_end(tmp_path, monkeypatch, capsys):
     assert on_disk.index.to_series().diff().dropna().eq(pd.Timedelta(days=1)).all()
     assert on_disk.index.min() == pd.Timestamp("2023-12-30")
 
-    # priority: eHYD beats DanubeAlert on the overlap day, DanubeAlert covers 2024
+    # priority: eHYD beats DanubeAlert and NOE on the overlap day; DanubeAlert/NOE cover 2024
     assert on_disk.loc["2023-12-31", "level_cm"] == 310.0
     assert on_disk.loc["2023-12-31", "level_cm_src"] == "ehyd"
+    assert on_disk.loc["2023-12-31", "flow_m3s"] == 1250.0
+    assert on_disk.loc["2023-12-31", "flow_m3s_src"] == "ehyd"
     assert on_disk.loc["2024-01-01", "level_cm_src"] == "danubealert"
+    assert on_disk.loc["2024-01-01", "flow_m3s"] == 1400.0
+    assert on_disk.loc["2024-01-01", "flow_m3s_src"] == "noe_csv"
     assert on_disk.loc["2024-01-02", "level_cm"] != on_disk.loc["2024-01-02", "level_cm"]   # NaN gap
 
     # today comes from the snapshot and is flagged provisional; yesterday is not
     today = pd.Timestamp.now(tz=lk.TZ).tz_localize(None).normalize()
     assert on_disk.loc[today, "level_cm_src"] == "ogc_snapshot"
     assert on_disk.loc[today, "flow_m3s"] == 1500.0
+    assert on_disk.loc[today, "flow_m3s_src"] == "ogc_snapshot"
     assert bool(on_disk.loc[today, "provisional"]) is True
     assert not on_disk.loc[: today - pd.Timedelta(days=1), "provisional"].any()
 
-    assert "Seam check on 1 overlapping days" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Seam check (level_cm, eHYD vs DanubeAlert) on 1 overlapping days" in out
+    assert "Seam check (flow_m3s, eHYD vs NOE) on 1 overlapping days" in out

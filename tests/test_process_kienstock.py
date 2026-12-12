@@ -18,12 +18,24 @@ import utils.process_kienstock as pk
 # ----------------------------------------------------------------------------
 # Helpers / fixtures
 # ----------------------------------------------------------------------------
-def mk(levels, start="2024-03-01", provisional=None, src="ehyd") -> pd.DataFrame:
-    """Raw-style frame (what load_raw returns) from a list of levels."""
+def mk(
+    levels,
+    start=None,
+    provisional=None,
+    src="ehyd",
+    flow=None,
+    flow_src="ehyd",
+) -> pd.DataFrame:
+    """Raw-style frame matching the current Parquet schema."""
+    if start is None:
+        start = pk.DATA_START
     idx = pd.date_range(start, periods=len(levels), freq="D", name="date")
+    flow_values = np.full(len(levels), np.nan, dtype="float64") if flow is None else np.asarray(flow, dtype="float64")
     return pd.DataFrame({
         "level_cm": np.asarray(levels, dtype="float64"),
         "level_cm_src": src,
+        "flow_m3s": flow_values,
+        "flow_m3s_src": flow_src,
         "provisional": False if provisional is None else provisional,
     }, index=idx)
 
@@ -33,8 +45,14 @@ def synthetic_raw(start="2015-01-01", end="2026-12-15", seed=0) -> pd.DataFrame:
     idx = pd.date_range(start, end, freq="D", name="date")
     rng = np.random.default_rng(seed)
     level = 300 + 100 * np.sin(2 * np.pi * idx.day_of_year / 365) + rng.normal(0, 10, len(idx))
-    return pd.DataFrame({"level_cm": level, "level_cm_src": "ehyd",
-                         "provisional": False, "flow_m3s": np.nan}, index=idx)
+    flow = 1000 + 150 * np.sin(2 * np.pi * idx.day_of_year / 365) + rng.normal(0, 15, len(idx))
+    return pd.DataFrame({
+        "level_cm": level,
+        "level_cm_src": "ehyd",
+        "flow_m3s": flow,
+        "flow_m3s_src": "ehyd",
+        "provisional": False,
+    }, index=idx)
 
 
 def make_features(raw: pd.DataFrame, clim_end="2022-12-31"):
@@ -69,10 +87,28 @@ def test_load_raw_normalises_timestamps_to_midnight(tmp_path):
     assert (out.index == out.index.normalize()).all()
 
 
-def test_load_raw_rejects_missing_columns(tmp_path):
-    df = mk([1, 2]).drop(columns="provisional")
-    with pytest.raises(ValueError, match="provisional"):
-        pk.load_raw(_save(df, tmp_path / "a.parquet"))
+@pytest.mark.parametrize("column", ["provisional", "level_cm_src", "flow_m3s", "flow_m3s_src"])
+def test_load_raw_rejects_missing_required_columns(tmp_path, column):
+    df = mk([1, 2]).drop(columns=column)
+    with pytest.raises(ValueError, match=column):
+        pk.load_raw(_save(df, tmp_path / f"missing_{column}.parquet"))
+
+
+def test_load_raw_discards_the_level_only_period_before_1978(tmp_path):
+    df = mk([10, 20, 30, 40], start="1977-12-30", flow=[np.nan, np.nan, 100.0, 110.0],
+            flow_src=[None, None, "ehyd", "ehyd"])
+    out = pk.load_raw(_save(df, tmp_path / "with_level_only_period.parquet"))
+
+    assert out.index.min() == pd.Timestamp("1978-01-01")
+    assert out.index.max() == pd.Timestamp("1978-01-02")
+    assert out["level_cm"].tolist() == [30.0, 40.0]
+    assert out["flow_m3s"].tolist() == [100.0, 110.0]
+
+
+def test_load_raw_rejects_file_with_no_data_after_data_start(tmp_path):
+    df = mk([10, 20], start="1977-12-30")
+    with pytest.raises(ValueError, match="no data on or after"):
+        pk.load_raw(_save(df, tmp_path / "before_data_start.parquet"))
 
 
 def test_load_raw_rejects_duplicate_dates(tmp_path):
@@ -97,6 +133,8 @@ def test_validate_report_on_a_deliberately_ugly_frame():
     df = pd.DataFrame({
         "level_cm": [100, 110, np.nan, np.nan, 400, 2000, 405],       # 2 NaN in a row, 1 impossible value
         "level_cm_src": ["ehyd"] * 4 + ["danubealert"] * 3,
+        "flow_m3s": [np.nan, 10.0, 11.0, np.nan, 12.0, 13.0, 14.0],
+        "flow_m3s_src": [None, "ehyd", "ehyd", None, "ehyd", "ehyd", "ehyd"],
         "provisional": [False] * 6 + [True],
     }, index=pd.DatetimeIndex(idx, name="date"))
 
@@ -113,16 +151,16 @@ def test_validate_report_on_a_deliberately_ugly_frame():
     assert r["provisional_dates"] == ["2024-01-08"]
     assert r["level_sources"]["ehyd"] == {"first": "2024-01-01", "last": "2024-01-04", "n": 4}
     assert r["level_sources"]["danubealert"]["n"] == 3
-    assert "flow_m3s" not in r
+    assert r["flow_m3s"] == {
+        "non_null": 5,
+        "nan": 2,
+        "first_available_date": "2024-01-02",
+        "last_available_date": "2024-01-08",
+    }
+    assert r["flow_sources"]["ehyd"] == {
+        "first": "2024-01-02", "last": "2024-01-08", "n": 5
+    }
     json.dumps(r)                                          # must be JSON-serialisable (it is written to disk)
-
-
-@pytest.mark.xfail(strict=True, raises=KeyError,
-                   reason="load_raw() does not require level_cm_src, but validate() indexes it directly "
-                          "(clean() guards it with `if ... in df.columns`). Either require the column in "
-                          "load_raw() or guard it in validate(); then delete this xfail.")
-def test_validate_without_source_column():
-    pk.validate(mk([1, 2, 3]).drop(columns="level_cm_src"))
 
 
 # ----------------------------------------------------------------------------
@@ -177,8 +215,10 @@ def test_clean_provisional_day_is_kept_for_display_only():
     assert out["level_provisional_cm"].iloc[:2].isna().all()
 
 
-def test_clean_builds_full_calendar_when_raw_rows_are_missing():
-    raw = mk([100, 110, 120, 130, 140]).drop(pd.Timestamp("2024-03-03"))
+def test_clean_builds_full_calendar_when_raw_rows_are_missing(monkeypatch):
+    # Keep this unit test's calendar small while exercising the same DATA_START anchoring rule.
+    monkeypatch.setattr(pk, "DATA_START", "2024-03-01")
+    raw = mk([100, 110, 120, 130, 140], start="2024-03-01").drop(pd.Timestamp("2024-03-03"))
     out = pk.clean(raw)
     assert len(out) == 5
     assert out.index.to_series().diff().dropna().eq(pd.Timedelta(days=1)).all()
@@ -194,12 +234,27 @@ def test_clean_does_not_modify_its_input():
     pd.testing.assert_frame_equal(raw, before)
 
 
-def test_clean_optional_columns():
-    raw = mk([100, 110]).drop(columns="level_cm_src")
-    raw["flow_m3s"] = [1000.0, np.nan]
+def test_clean_preserves_flow_values_and_source_without_interpolating_flow():
+    raw = mk([100, 110, 120], flow=[1000.0, np.nan, 1200.0],
+             flow_src=["ehyd", None, "ehyd"])
     out = pk.clean(raw)
-    assert "level_src" not in out.columns
+
     assert out["flow_m3s"].tolist()[0] == 1000.0
+    assert np.isnan(out["flow_m3s"].iloc[1])
+    assert out["flow_m3s"].iloc[2] == 1200.0
+    assert out["flow_m3s_src"].iloc[0] == "ehyd"
+    assert pd.isna(out["flow_m3s_src"].iloc[1])
+    assert out["flow_m3s_src"].iloc[2] == "ehyd"
+
+
+def test_clean_starts_calendar_at_data_start_even_if_first_raw_row_is_later():
+    raw = mk([100, 110], start="1978-01-03", flow=[1000.0, 1100.0])
+    out = pk.clean(raw)
+
+    assert out.index.min() == pd.Timestamp(pk.DATA_START)
+    assert out.index.max() == pd.Timestamp("1978-01-04")
+    assert out["level_cm"].iloc[:2].isna().all()   # leading days are not extrapolated
+    assert out["flow_m3s"].iloc[:2].isna().all()
 
 
 # ----------------------------------------------------------------------------
@@ -465,6 +520,9 @@ def test_write_parquet_leaves_no_tmp_file(tmp_path):
 def full_raw(tmp_path_factory):
     """Raw file shaped like the loader's output: 1976 .. 2026-12-10, last day provisional."""
     raw = synthetic_raw("1976-01-01", "2026-12-10", seed=1)
+    # The input has level data from 1976, but flow is only available from 1978-01-01.
+    raw.loc[:"1977-12-31", "flow_m3s"] = np.nan
+    raw.loc[:"1977-12-31", "flow_m3s_src"] = None
     raw.loc["2020-06-10":"2020-06-11", "level_cm"] = np.nan        # a 2-day gap to be interpolated
     raw["provisional"] = raw.index == raw.index.max()
     path = tmp_path_factory.mktemp("raw") / "kienstock_daily.parquet"
@@ -485,11 +543,17 @@ def test_build_end_to_end(full_raw, tmp_path):
     assert not list(out.glob("*.tmp"))
 
     report = json.loads((out / "quality_report.json").read_text())
-    assert report["rows"] == len(pd.date_range("1976-01-01", "2026-12-10"))
+    expected_days = len(pd.date_range("1978-01-01", "2026-12-10"))
+    assert report["first_date"] == "1978-01-01"
+    assert report["rows"] == expected_days             # the 1976-1977 level-only period is discarded
+    assert report["flow_m3s"]["non_null"] == expected_days
+    assert report["flow_m3s"]["first_available_date"] == "1978-01-01"
+    assert report["flow_m3s"]["last_available_date"] == "2026-12-10"
     assert report["provisional_dates"] == ["2026-12-10"]
     assert report["clean"]["last_final_date"] == "2026-12-09"      # provisional day is excluded
     assert report["clean"]["imputed_days"] == 2
-    assert report["climatology"]["min_obs_per_bin"] == 48          # 1976..2023, every bin
+    assert report["climatology"]["period"] == ["1978-01-01", "2023-12-31"]
+    assert report["climatology"]["min_obs_per_bin"] == 46          # 1978..2023, every bin
     assert report["january_table"]["issue_date"] == "2026-12-09"
     assert report["january_table"]["horizon_days_at_forecast_row"] == 23
     assert report["january_table"]["status_counts"]["pending"] == 1
@@ -501,8 +565,11 @@ def test_build_end_to_end(full_raw, tmp_path):
     assert fut.index.max() == pd.Timestamp("2027-01-31")
 
     clean = pd.read_parquet(out / "kienstock_clean.parquet")
+    assert clean.index.min() == pd.Timestamp("1978-01-01")
     assert clean.loc["2026-12-10", "provisional"]
     assert np.isnan(clean.loc["2026-12-10", "level_cm"])
+    assert pd.notna(clean.loc["1978-01-01", "flow_m3s"])
+    assert clean.loc["1978-01-01", "flow_m3s_src"] == "ehyd"
 
 
 def test_build_is_reproducible(full_raw, tmp_path):
