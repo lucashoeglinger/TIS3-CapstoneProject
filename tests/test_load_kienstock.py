@@ -20,7 +20,6 @@ import utils.load_kienstock as lk
 EHYD_TEXT = """\
 Messstelle: Kienstock
 HZB-Nummer: 207357
-Einheit: cm
 Pegelnullpunkt:
 01.01.1900;190,25;
 Werte:
