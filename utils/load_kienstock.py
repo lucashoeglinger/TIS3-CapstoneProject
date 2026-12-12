@@ -2,9 +2,10 @@
 """Kienstock (HZB 207357): one daily dataset from three sources, stored as Parquet.
 
 Sources (priority order when several have a value for the same day):
-  1. eHYD CSV              official history, up to the end of 2023
-  2. DanubeAlert API       daily water level 2024 -> today
-  3. OGC API pegel_aktuell ONE current reading per call (no history!), so we collect
+  1. eHYD CSV              official history, up to the end of 2023 (water level AND flow)
+  2. DanubeAlert API       daily water level 2024 -> today (the API has no flow)
+  3. NOE CSV               daily mean flow 2002 -> yesterday (unchecked raw data), used for 2024 -> today
+  4. OGC API pegel_aktuell ONE current reading per call (no history!), so we collect
                            snapshots ourselves and average them per day
 
 Usage:
@@ -36,10 +37,15 @@ OGC_ITEMS = "https://gis.lfrz.gv.at/api/geodata/i000501/ogc/features/v1/collecti
 EHYD_URL = "https://ehyd.gv.at/services/MessstellenExtraData/owf"
 DANUBEALERT_URL = "https://danubealert.com/api/v1/stations/kienstock/observations"
 
-EHYD_FILES = {"level_cm": 2}
+# column -> `file` id of the eHYD export: 2 = water level (W-Tagesmittel), 5 = flow (Q-Tagesmittel).
+# load_ehyd() checks the unit in the file header and stops if the file is not the expected one.
+EHYD_FILES = {"level_cm": 2, "flow_m3s": 5}
+# regex that must match the unit in the header of the matching file (after ³ -> 3, lower case)
+EHYD_UNITS = {"level_cm": r"\bcm\b", "flow_m3s": r"m3\s*/\s*s"}
 
 # Start BEFORE eHYD ends, so the two sources overlap and the seam can be checked.
 DANUBEALERT_FROM = "2023-01-01"
+NOE_URL = f"https://www.noel.gv.at/wasserstand/kidata/stationdata/{HZB}_Durchfluss_Jahr.csv"
 
 # (pegel_aktuell "parameter", normalised "einheit") -> column name
 SNAPSHOT_COLUMNS = {("Q", "m3/s"): "flow_m3s", ("W", "cm"): "level_cm"}
@@ -144,6 +150,18 @@ def parse_ehyd(raw: bytes, column: str) -> tuple[list[str], pd.Series]:
     return header, s
 
 
+def check_ehyd_header(header: list[str], column: str, file_id: int) -> None:
+    """Guard against a wrong `file` id: a flow file must never end up in the level column.
+    Fails if the header shows the unit of ANOTHER column; only warns if it shows no unit at all."""
+    text = " ".join(header).replace("³", "3").lower()
+    if re.search(EHYD_UNITS[column], text):
+        return
+    if any(re.search(p, text) for c, p in EHYD_UNITS.items() if c != column):
+        raise ValueError(f"eHYD file={file_id} does not look like '{column}' (wrong file id?). "
+                         f"Header was: {header}. Fix EHYD_FILES and delete data/raw/ehyd_{HZB}_file{file_id}.raw")
+    warnings.warn(f"eHYD file={file_id}: could not confirm the unit for '{column}' in the header: {header}")
+
+
 def load_ehyd(force: bool = False) -> pd.DataFrame:
     """Historical data changes rarely, so the raw download is cached on disk."""
     RAW.mkdir(parents=True, exist_ok=True)
@@ -154,6 +172,7 @@ def load_ehyd(force: bool = False) -> pd.DataFrame:
         if fresh:
             path.write_bytes(get(EHYD_URL, id=HZB, file=file_id).content)
         header, s = parse_ehyd(path.read_bytes(), column)
+        check_ehyd_header(header, column, file_id)
         cols[column] = to_daily(s)
         print(f"eHYD file={file_id} -> {column}: {len(cols[column])} days, "
               f"{cols[column].index.min().date()} .. {cols[column].index.max().date()}")
@@ -185,7 +204,58 @@ def load_danubealert() -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------------
-# Source 3: OGC API pegel_aktuell (current reading only)
+# Source 3: NOE CSV (daily flow 2002 -> yesterday, unchecked raw data)
+# ----------------------------------------------------------------------------
+_NOE_ROW = re.compile(r"^\s*(\d{4}-\d{2}-\d{2})(?:[ T]\d{2}:\d{2}:\d{2})?\s*;(.*)$")
+
+
+def parse_noe(raw: bytes) -> pd.DataFrame:
+    """Parse the NOE flow export. Layout:
+        Zeitreihenname;Tagesminimum;Tagesmittel;Tagesmaximum
+        Einheit;m³/s;m³/s;m³/s
+        Datum;Wert;Wert;Wert
+        2002-01-01 00:00:00;2340;2550;2760
+    Only the 'Tagesmittel' column is used (found by name, not by position)."""
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252")
+
+    lines = text.splitlines()
+    names = next((l.split(";") for l in lines if l.lower().startswith("zeitreihenname")), None)
+    if names is None or "Tagesmittel" not in names:
+        raise ValueError("NOE file: no 'Zeitreihenname' line with a 'Tagesmittel' column found.")
+    pos = names.index("Tagesmittel")
+    units = next((l.split(";") for l in lines if l.lower().startswith("einheit")), None)
+    if units is not None and not re.search(EHYD_UNITS["flow_m3s"], units[pos].replace("³", "3").lower()):
+        raise ValueError(f"NOE file: unexpected unit for Tagesmittel: {units[pos]!r} (expected m3/s)")
+
+    stamps, values = [], []
+    for line in lines:
+        m = _NOE_ROW.match(line)
+        if m:
+            cells = m[2].split(";")  # cells[0] is the first value column, i.e. pos - 1 in `names`
+            stamps.append(m[1])
+            values.append(cells[pos - 1].strip().replace(",", ".") if len(cells) >= pos else "")
+    if not stamps:
+        raise ValueError("NOE file contains no data rows.")
+    s = pd.Series(pd.to_numeric(values, errors="coerce"),
+                  index=pd.to_datetime(stamps, format="%Y-%m-%d"), name="flow_m3s")
+    return to_daily(s).to_frame()
+
+
+def load_noe() -> pd.DataFrame:
+    """Recent days change with every run, so this is downloaded again each time."""
+    r = get(NOE_URL)
+    RAW.mkdir(parents=True, exist_ok=True)
+    (RAW / f"noe_{HZB}_durchfluss.csv").write_bytes(r.content)
+    df = parse_noe(r.content)
+    print(f"NOE flow: {len(df)} days, {df.index.min().date()} .. {df.index.max().date()}")
+    return df
+
+
+# ----------------------------------------------------------------------------
+# Source 4: OGC API pegel_aktuell (current reading only)
 # ----------------------------------------------------------------------------
 def parse_snapshot(payload: dict) -> pd.DataFrame:
     if payload.get("numberMatched", 0) > payload.get("numberReturned", 0):
@@ -252,26 +322,29 @@ def merge_by_priority(sources: list[tuple[str, pd.DataFrame]], columns: list[str
     return out
 
 
-def seam_report(ehyd: pd.DataFrame, danube: pd.DataFrame, col: str = "level_cm") -> None:
-    """Sanity check: do eHYD and DanubeAlert agree on the days where both have data?"""
-    if col not in ehyd or col not in danube:
+def seam_report(ehyd: pd.DataFrame, other: pd.DataFrame, col: str = "level_cm",
+                name: str = "DanubeAlert") -> None:
+    """Sanity check: do eHYD and another source agree on the days where both have data?"""
+    if col not in ehyd or col not in other:
         return
-    both = pd.concat([ehyd[col], danube[col]], axis=1, keys=["ehyd", "danube"]).dropna()
+    both = pd.concat([ehyd[col], other[col]], axis=1, keys=["ehyd", "other"]).dropna()
     if both.empty:
-        print("Seam check: eHYD and DanubeAlert do not overlap, so datum/units are unchecked!")
+        print(f"Seam check ({col}): eHYD and {name} do not overlap, so datum/units are unchecked!")
         return
-    d = both["danube"] - both["ehyd"]
-    print(f"Seam check on {len(both)} overlapping days: mean diff {d.mean():+.1f} cm, "
-          f"max |diff| {d.abs().max():.0f} cm")
+    d = both["other"] - both["ehyd"]
+    print(f"Seam check ({col}, eHYD vs {name}) on {len(both)} overlapping days: "
+          f"mean diff {d.mean():+.1f}, max |diff| {d.abs().max():.0f}")
 
 
 def build() -> pd.DataFrame:
     collect_snapshot()
-    ehyd, danube, snap = load_ehyd(), load_danubealert(), snapshots_daily()
-    seam_report(ehyd, danube)
+    ehyd, danube, noe, snap = load_ehyd(), load_danubealert(), load_noe(), snapshots_daily()
+    for col in COLUMNS:
+        seam_report(ehyd, danube, col, "DanubeAlert")
+        seam_report(ehyd, noe, col, "NOE")
 
     daily = merge_by_priority(
-        [("ehyd", ehyd), ("danubealert", danube), ("ogc_snapshot", snap)], COLUMNS)
+        [("ehyd", ehyd), ("danubealert", danube), ("noe_csv", noe), ("ogc_snapshot", snap)], COLUMNS)
     # expose gaps explicitly: one row per calendar day, NaN where nothing is known
     daily = daily.reindex(pd.date_range(daily.index.min(), daily.index.max(), freq="D", name="date"))
     today = pd.Timestamp.now(tz=TZ).tz_localize(None).normalize()

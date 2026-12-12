@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Kienstock processing pipeline.
 
-raw daily Parquet (from load_kienstock.py)
-    -> 1. load      read + normalise the index
+raw daily Parquet (from load_kienstock.py; processing starts at 1978-01-01)
+    -> 1. load      read + normalise the index; drop the 1976-1977 level-only period
     -> 2. validate  quality report (gaps, seams, ranges, jumps)
     -> 3. clean     full daily calendar, drop provisional day, fill short gaps
     -> 4. features  climatology, anomaly, lags, rolling stats, calendar
@@ -11,7 +11,7 @@ raw daily Parquet (from load_kienstock.py)
 
 Run (from the folder that holds the raw parquet (`clean/`)):
     uv run python process_kienstock.py build
-    uv run python process_kienstock.py build --raw data/clean/kienstock_daily.parquet --out processed
+    uv run python process_kienstock.py build --raw data/clean/kienstock_daily.parquet --out data/processed
     uv run python process_kienstock.py build --issue-date 2026-12-01      # pin the issue date
 
 Re-run it whenever load_kienstock.py has refreshed the raw file: every output is
@@ -32,11 +32,13 @@ import pandas as pd
 RAW_DEFAULT = Path("kienstock_daily.parquet")
 OUT_DEFAULT = Path("data/processed")
 
+DATA_START = "1978-01-01"       # flow measurements start here; discard the earlier level-only period
+
 LEVEL_RANGE_CM = (0.0, 1500.0)   # physically plausible gauge readings at Kienstock
 MAX_GAP_DAYS = 3                 # interpolate gaps up to this length, leave longer ones NaN
 JUMP_FLAG_CM = 150.0             # day-to-day change that is only REPORTED (floods are real!)
 
-CLIM_START, CLIM_END = "1976-01-01", "2023-12-31"   # reference period for the climatology
+CLIM_START, CLIM_END = DATA_START, "2023-12-31"   # reference period for the climatology
 CLIM_SMOOTH_DAYS = 15            # circular smoothing of the day-of-year mean (odd!)
 CLIM_STD_SMOOTH_DAYS = 31        # circular smoothing of the day-of-year std (odd!)
 CLIM_MIN_OBS_PER_BIN = 20        # fewer observations in a day-of-year bin -> error, not a silent fill
@@ -59,11 +61,23 @@ def load_raw(path: Path) -> pd.DataFrame:
     df.index.name = "date"
     df = df.sort_index()
 
-    missing = {"level_cm", "provisional"} - set(df.columns)
+    # The current input contains both measurements and their source labels. Require the flow
+    # columns as well, so a wrong/old parquet file cannot silently produce a level-only dataset.
+    required = {
+        "level_cm", "level_cm_src", "flow_m3s", "flow_m3s_src", "provisional"
+    }
+    missing = required - set(df.columns)
     if missing:
         raise ValueError(f"raw file lacks required columns: {sorted(missing)}")
     if df.index.has_duplicates:
         raise ValueError("raw file has duplicate dates - the loader should give one row per day")
+
+    # Level data begins in 1976, but flow data is only available from 1978-01-01.
+    # Keep the two series aligned for every downstream processing step.
+    data_start = pd.Timestamp(DATA_START)
+    df = df.loc[df.index >= data_start].copy()
+    if df.empty:
+        raise ValueError(f"raw file contains no data on or after {DATA_START}")
     return df
 
 
@@ -102,8 +116,19 @@ def validate(df: pd.DataFrame) -> dict:
         str(k): {"first": str(g.index.min().date()), "last": str(g.index.max().date()), "n": int(len(g))}
         for k, g in df.groupby(df["level_cm_src"].astype("object"))
     }
-    if "flow_m3s" in df.columns:
-        report["flow_m3s"] = int(df["flow_m3s"].notna().sum())
+
+    flow = df["flow_m3s"].astype("float64")
+    flow_valid = flow.dropna()
+    report["flow_m3s"] = {
+        "non_null": int(flow.notna().sum()),
+        "nan": int(flow.isna().sum()),
+        "first_available_date": str(flow_valid.index.min().date()) if not flow_valid.empty else None,
+        "last_available_date": str(flow_valid.index.max().date()) if not flow_valid.empty else None,
+    }
+    report["flow_sources"] = {
+        str(k): {"first": str(g.index.min().date()), "last": str(g.index.max().date()), "n": int(len(g))}
+        for k, g in df.groupby(df["flow_m3s_src"].astype("object"))
+    }
     return report
 
 
@@ -118,8 +143,12 @@ def clean(df: pd.DataFrame, max_gap: int = MAX_GAP_DAYS) -> pd.DataFrame:
     level_masked          True where a raw value existed but was rejected as out of range
     level_provisional_cm  the raw value of a provisional (partial-day) row, for display only
     level_src             raw source; 'interpolated' where imputed; NaN wherever level_cm is NaN
+    flow_m3s              original flow measurement; missing values are left missing
+    flow_m3s_src          source of the original flow measurement
     """
-    full = pd.date_range(df.index.min(), df.index.max(), freq="D", name="date")
+    # Start the calendar at the common level/flow start, even if the first raw row is later
+    # because of a missing observation on the first day(s).
+    full = pd.date_range(DATA_START, df.index.max(), freq="D", name="date")
     df = df.reindex(full)
 
     lvl_raw = df["level_cm"].astype("float64")
@@ -150,8 +179,8 @@ def clean(df: pd.DataFrame, max_gap: int = MAX_GAP_DAYS) -> pd.DataFrame:
     if "level_cm_src" in df.columns:
         src = df["level_cm_src"].astype("object")
         out["level_src"] = src.mask(level.isna()).mask(imputed, "interpolated")
-    if "flow_m3s" in df.columns:
-        out["flow_m3s"] = df["flow_m3s"].astype("float64")         # almost empty - not used downstream
+    out["flow_m3s"] = df["flow_m3s"].astype("float64")
+    out["flow_m3s_src"] = df["flow_m3s_src"].astype("object")
 
     assert out.index.is_unique and out.index.is_monotonic_increasing
     return out
@@ -383,6 +412,7 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
 
     last_final = clean_df["level_cm"].last_valid_index()
     report["clean"] = {
+        "data_start": DATA_START,
         "last_final_date": str(last_final.date()),
         "imputed_days": int(clean_df["level_imputed"].sum()),
         "masked_out_of_range_days": int(clean_df["level_masked"].sum()),
