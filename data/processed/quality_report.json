@@ -1,7 +1,7 @@
 {
   "first_date": "1978-01-01",
-  "last_date": "2026-12-11",
-  "rows": 17877,
+  "last_date": "2026-12-12",
+  "rows": 17878,
   "calendar_days_missing": 0,
   "level_nan": 8,
   "level_nan_dates": [
@@ -20,13 +20,13 @@
   "level_max_cm": 1078.0,
   "jumps_over_150cm": 125,
   "provisional_dates": [
-    "2026-12-11"
+    "2026-12-12"
   ],
   "level_sources": {
     "danubealert": {
       "first": "2024-01-01",
-      "last": "2026-12-11",
-      "n": 1068
+      "last": "2026-12-12",
+      "n": 1069
     },
     "ehyd": {
       "first": "1978-01-01",
@@ -35,10 +35,10 @@
     }
   },
   "flow_m3s": {
-    "non_null": 17877,
+    "non_null": 17878,
     "nan": 0,
     "first_available_date": "1978-01-01",
-    "last_available_date": "2026-12-11"
+    "last_available_date": "2026-12-12"
   },
   "flow_sources": {
     "ehyd": {
@@ -48,18 +48,18 @@
     },
     "noe_csv": {
       "first": "2024-01-01",
-      "last": "2026-12-10",
-      "n": 1075
+      "last": "2026-12-11",
+      "n": 1076
     },
     "ogc_snapshot": {
-      "first": "2026-12-11",
-      "last": "2026-12-11",
+      "first": "2026-12-12",
+      "last": "2026-12-12",
       "n": 1
     }
   },
   "clean": {
     "data_start": "1978-01-01",
-    "last_final_date": "2026-12-10",
+    "last_final_date": "2026-12-11",
     "imputed_days": 8,
     "masked_out_of_range_days": 0,
     "level_nan_after_clean": 1,
@@ -75,13 +75,13 @@
   },
   "january_table": {
     "target_year": 2027,
-    "issue_date": "2026-12-10",
+    "issue_date": "2026-12-11",
     "rows": 49,
     "status_counts": {
       "complete": 48,
       "pending": 1
     },
-    "horizon_days_at_forecast_row": 22,
+    "horizon_days_at_forecast_row": 21,
     "max_missing_days_allowed": 0
   }
 }
