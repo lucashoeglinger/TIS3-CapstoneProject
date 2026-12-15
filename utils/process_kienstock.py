@@ -10,7 +10,6 @@ raw daily Parquet (from load_kienstock.py; processing starts at 1978-01-01)
 Run (from the folder that holds the raw parquet (`clean/`)):
     uv run python process_kienstock.py build
     uv run python process_kienstock.py build --raw data/clean/kienstock_daily.parquet --out data/processed
-    uv run python process_kienstock.py build --issue-date 2026-12-01      # pin the issue date
 
 Re-run it whenever load_kienstock.py has refreshed the raw file: every output is
 rebuilt from scratch, so there is no state to keep in sync.
@@ -332,9 +331,8 @@ def main() -> None:
     p.add_argument("--raw", type=Path, default=RAW_DEFAULT, help="raw daily parquet from load_kienstock.py")
     p.add_argument("--out", type=Path, default=OUT_DEFAULT, help="output folder")
     p.add_argument("--max-gap", type=int, default=MAX_GAP_DAYS, help="longest gap (days) to interpolate")
-    p.add_argument("--issue-date", default=None, help="YYYY-MM-DD; default = last observation (capped at 31 Dec before the target)")
     a = p.parse_args()
-    build(a.raw, a.out, a.max_gap, a.target_year, a.issue_date, a.jan_max_missing)
+    build(a.raw, a.out, a.max_gap)
 
 
 if __name__ == "__main__":
