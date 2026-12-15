@@ -374,22 +374,6 @@ def january_table(
 
 
 # ----------------------------------------------------------------------------
-# Future frame
-# ----------------------------------------------------------------------------
-def future_frame(feat: pd.DataFrame, clim: pd.DataFrame, target_year: int) -> pd.DataFrame:
-    last = feat["level_cm"].last_valid_index()
-    idx = pd.date_range(last + pd.Timedelta(days=1), pd.Timestamp(target_year, 1, 31), freq="D", name="date")
-    doy = _doy365(idx)
-    fut = pd.DataFrame(index=idx)
-    fut["clim_cm"] = clim_lookup(clim["clim_mean"], idx)
-    fut["clim_std_cm"] = clim_lookup(clim["clim_std"], idx)
-    fut["doy_sin"], fut["doy_cos"] = np.sin(2 * np.pi * doy / 365.0), np.cos(2 * np.pi * doy / 365.0)
-    fut["month"] = idx.month
-    fut["horizon_days"] = (idx - last).days
-    return fut
-
-
-# ----------------------------------------------------------------------------
 # Write
 # ----------------------------------------------------------------------------
 def write_parquet(df: pd.DataFrame, path: Path) -> None:
@@ -408,7 +392,6 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
     clim = fit_climatology(clean_df["level_cm"], CLIM_START, CLIM_END)
     feat = add_features(clean_df, clim)
     jan, issue = january_table(feat, target_year, issue_date, jan_max_missing)
-    fut = future_frame(feat, clim, target_year)
 
     last_final = clean_df["level_cm"].last_valid_index()
     report["clean"] = {
@@ -436,7 +419,6 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
     write_parquet(clean_df, out_dir / "kienstock_clean.parquet")
     write_parquet(feat, out_dir / "kienstock_features.parquet")
     write_parquet(jan, out_dir / "kienstock_january.parquet")
-    write_parquet(fut, out_dir / "kienstock_future.parquet")
     write_parquet(clim , out_dir / "kienstock_climatology.parquet")
     (out_dir / "quality_report.json").write_text(json.dumps(report, indent=2, default=str))
 
@@ -445,8 +427,6 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
           f"-> {report['clean']['level_nan_after_clean']} left after cleaning "
           f"({report['clean']['imputed_days']} interpolated)")
     print(f"provisional: {report['provisional_dates']} (excluded from training)")
-    print(f"last final : {last_final.date()}   forecast frame: {fut.index.min().date()} .. {fut.index.max().date()} "
-          f"({len(fut)} days)")
     print(f"january tbl: {len(jan)} rows, forecast row = {jan.index.max()} (horizon {jan['horizon_days'].iloc[-1]} d)")
     print(f"written to : {out_dir.resolve()}")
 
