@@ -4,7 +4,7 @@ Stationsnummer;207357;;
 Parameter;Durchfluss;;
 Zeitreihenname;Tagesminimum;Tagesmittel;Tagesmaximum
 von;2002-01-01 00:00:00;;
-bis;2026-12-11 00:00:00;;
+bis;2026-12-13 00:00:00;;
 Einheit;m³/s;m³/s;m³/s
 ;;;
 Datum;Wert;Wert;Wert
@@ -9119,3 +9119,5 @@ Datum;Wert;Wert;Wert
 2026-12-09 00:00:00;755;767;799
 2026-12-10 00:00:00;702;878;1080
 2026-12-11 00:00:00;1060;1640;2090
+2026-12-12 00:00:00;1470;1680;2050
+2026-12-13 00:00:00;1340;1460;1490
