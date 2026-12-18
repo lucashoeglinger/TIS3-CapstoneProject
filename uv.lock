@@ -3962,7 +3962,7 @@ requires-dist = [
 [[package]]
 name = "tis3il-ws25-project"
 version = "0.1.0"
-source = { git = "https://github.com/lucashoeglinger/TIS3IL-WS25-Project.git#c7ab36bfe5e2925d6b5c492801a168e2145a265d" }
+source = { git = "https://github.com/lucashoeglinger/TIS3IL-WS25-Project.git#d5257f7c4f24635b525f7c89162ef8a000d12811" }
 dependencies = [
     { name = "fastparquet" },
     { name = "import-ipynb" },

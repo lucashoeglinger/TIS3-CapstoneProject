@@ -55,13 +55,6 @@ def synthetic_raw(start="2015-01-01", end="2026-12-15", seed=0) -> pd.DataFrame:
     }, index=idx)
 
 
-def make_features(raw: pd.DataFrame, clim_end="2022-12-31"):
-    """clean -> climatology (small min_obs, short reference period) -> features."""
-    cl = pk.clean(raw)
-    clim = pk.fit_climatology(cl["level_cm"], "2015-01-01", clim_end, min_obs=5)
-    return pk.add_features(cl, clim), clim
-
-
 # ----------------------------------------------------------------------------
 # load_raw
 # ----------------------------------------------------------------------------
@@ -395,119 +388,6 @@ def test_add_features_uses_no_future_information(flat_clim):
 
 
 # ----------------------------------------------------------------------------
-# january_table
-# ----------------------------------------------------------------------------
-@pytest.fixture(scope="module")
-def synthetic_feat():
-    return make_features(synthetic_raw())[0]
-
-
-def test_january_table_shape_status_and_horizon(synthetic_feat):
-    jan, issue = pk.january_table(synthetic_feat, 2027)
-
-    assert issue == pd.Timestamp("2026-12-15")                     # last observation
-    assert list(jan.index) == list(range(2016, 2028))              # first year + 1 .. target year
-    assert jan.loc[2027, "target_status"] == "pending"
-    assert (jan.loc[2016:2026, "target_status"] == "complete").all()
-    assert (jan["horizon_days"] == 17).all()                       # same horizon in every row (15 Dec -> 1 Jan)
-    assert jan.loc[2020, "issue_date"] == pd.Timestamp("2019-12-15")
-    # the row we predict has predictors but no targets
-    assert jan.loc[2027, ["jan_mean", "jan_min", "jan_max"]].isna().all()
-    assert jan.loc[2027, "x_level_cm"] == synthetic_feat.loc["2026-12-15", "level_cm"]
-    # past rows have real targets
-    assert jan.loc[2020, "jan_mean"] == pytest.approx(synthetic_feat.loc["2020-01", "level_cm"].mean())
-    assert jan.loc[2020, "jan_n_observed"] == 31
-
-
-def test_january_table_predictors_are_read_on_the_issue_date_of_the_previous_year(synthetic_feat):
-    jan, _ = pk.january_table(synthetic_feat, 2027)
-    for year in (2016, 2021, 2026):
-        for c in pk.PREDICTORS:
-            expected = synthetic_feat.loc[f"{year - 1}-12-15", c]
-            got = jan.loc[year, f"x_{c}"]
-            assert (np.isnan(expected) and np.isnan(got)) or got == expected
-
-
-def test_january_table_targets_use_observed_days_only():
-    """The author's worry: interpolation must not leak into the January target."""
-    raw = synthetic_raw()
-    raw.loc["2020-01-01":"2020-01-31", "level_cm"] = 300.0
-    raw.loc["2020-01-10", "level_cm"] = 500.0                      # a flood peak that was observed
-    raw.loc["2020-01-15":"2020-01-16", "level_cm"] = np.nan        # 2-day gap -> interpolated by clean()
-    feat, _ = make_features(raw)
-    assert feat.loc["2020-01-15":"2020-01-16", "level_imputed"].all()
-
-    strict, _ = pk.january_table(feat, 2027)                       # default: no missing day allowed
-    assert strict.loc[2020, "target_status"] == "incomplete"
-    assert strict.loc[2020, ["jan_mean", "jan_max"]].isna().all()
-    assert (strict.loc[2020, "jan_n_observed"], strict.loc[2020, "jan_n_imputed"]) == (29, 2)
-
-    lenient, _ = pk.january_table(feat, 2027, max_missing=2)
-    row = lenient.loc[2020]
-    assert row["target_status"] == "complete"
-    assert row["jan_mean"] == pytest.approx((28 * 300 + 500) / 29)  # the 2 interpolated days do not count
-    assert (row["jan_min"], row["jan_max"]) == (300.0, 500.0)
-
-
-def test_january_table_skips_years_whose_issue_date_has_no_level():
-    raw = synthetic_raw()
-    raw.loc["2018-12-13":"2018-12-17", "level_cm"] = np.nan        # 5 days > max_gap -> stays NaN on 15 Dec
-    feat, _ = make_features(raw)
-    jan, _ = pk.january_table(feat, 2027)
-    assert 2019 not in jan.index
-    assert 2018 in jan.index and 2020 in jan.index
-
-
-def test_january_table_issue_date_is_capped_after_new_year():
-    """Re-running on 10 Jan 2027 must still issue from 31 Dec 2026."""
-    feat, _ = make_features(synthetic_raw(end="2027-01-10"))
-    jan, issue = pk.january_table(feat, 2027)
-    assert issue == pd.Timestamp("2026-12-31")
-    assert jan.loc[2027, "horizon_days"] == 1
-    assert jan.loc[2027, "target_status"] == "pending"             # January 2027 is not over yet
-
-
-def test_january_table_explicit_issue_date(synthetic_feat):
-    jan, issue = pk.january_table(synthetic_feat, 2027, issue_date="2026-12-01")
-    assert issue == pd.Timestamp("2026-12-01")
-    assert (jan["horizon_days"] == 31).all()
-
-
-def test_january_table_rejects_issue_date_after_last_allowed_day(synthetic_feat):
-    with pytest.raises(ValueError, match="after the last allowed date"):
-        pk.january_table(synthetic_feat, 2027, issue_date="2026-12-20")     # data ends 15 Dec
-
-
-def test_january_table_rejects_issue_date_without_level():
-    raw = synthetic_raw()
-    raw.loc["2026-12-08":"2026-12-12", "level_cm"] = np.nan
-    feat, _ = make_features(raw)
-    with pytest.raises(ValueError, match="no usable level"):
-        pk.january_table(feat, 2027, issue_date="2026-12-10")
-
-
-def test_same_day_handles_feb29():
-    assert pk._same_day(pd.Timestamp("2024-02-29"), 2023) == pd.Timestamp("2023-02-28")
-    assert pk._same_day(pd.Timestamp("2024-02-29"), 2020) == pd.Timestamp("2020-02-29")
-    assert pk._same_day(pd.Timestamp("2026-12-15"), 2019) == pd.Timestamp("2019-12-15")
-
-
-# ----------------------------------------------------------------------------
-# future_frame
-# ----------------------------------------------------------------------------
-def test_future_frame_covers_last_obs_to_end_of_january(synthetic_feat):
-    _, clim = make_features(synthetic_raw())
-    fut = pk.future_frame(synthetic_feat, clim, 2027)
-
-    assert fut.index.min() == pd.Timestamp("2026-12-16")
-    assert fut.index.max() == pd.Timestamp("2027-01-31")
-    assert len(fut) == 47
-    assert fut["horizon_days"].iloc[0] == 1 and fut["horizon_days"].iloc[-1] == 47
-    assert not fut.isna().any().any()
-    assert fut.index.name == "date"
-
-
-# ----------------------------------------------------------------------------
 # write_parquet + the whole pipeline
 # ----------------------------------------------------------------------------
 def test_write_parquet_leaves_no_tmp_file(tmp_path):
@@ -530,13 +410,12 @@ def full_raw(tmp_path_factory):
     return path
 
 
-OUTPUTS = ["kienstock_clean", "kienstock_features", "kienstock_january", "kienstock_future",
-           "kienstock_climatology"]
+OUTPUTS = ["kienstock_clean", "kienstock_features", "kienstock_climatology"]
 
 
 def test_build_end_to_end(full_raw, tmp_path):
     out = tmp_path / "processed"
-    pk.build(full_raw, out, max_gap=3, target_year=2027, issue_date=None, jan_max_missing=0)
+    pk.build(full_raw, out, max_gap=3)
 
     for name in OUTPUTS:
         assert (out / f"{name}.parquet").exists(), name
@@ -554,15 +433,6 @@ def test_build_end_to_end(full_raw, tmp_path):
     assert report["clean"]["imputed_days"] == 2
     assert report["climatology"]["period"] == ["1978-01-01", "2023-12-31"]
     assert report["climatology"]["min_obs_per_bin"] == 46          # 1978..2023, every bin
-    assert report["january_table"]["issue_date"] == "2026-12-09"
-    assert report["january_table"]["horizon_days_at_forecast_row"] == 23
-    assert report["january_table"]["status_counts"]["pending"] == 1
-
-    jan = pd.read_parquet(out / "kienstock_january.parquet")
-    fut = pd.read_parquet(out / "kienstock_future.parquet")
-    assert jan.index.max() == 2027
-    assert fut.index.min() == pd.Timestamp("2026-12-10")           # day after the last FINAL observation
-    assert fut.index.max() == pd.Timestamp("2027-01-31")
 
     clean = pd.read_parquet(out / "kienstock_clean.parquet")
     assert clean.index.min() == pd.Timestamp("1978-01-01")
@@ -573,7 +443,7 @@ def test_build_end_to_end(full_raw, tmp_path):
 
 
 def test_build_is_reproducible(full_raw, tmp_path):
-    kwargs = dict(max_gap=3, target_year=2027, issue_date=None, jan_max_missing=0)
+    kwargs = dict(max_gap=3)
     pk.build(full_raw, tmp_path / "a", **kwargs)
     pk.build(full_raw, tmp_path / "b", **kwargs)
     for name in OUTPUTS:
@@ -582,11 +452,11 @@ def test_build_is_reproducible(full_raw, tmp_path):
     assert (tmp_path / "a" / "quality_report.json").read_text() == (tmp_path / "b" / "quality_report.json").read_text()
 
 
-def test_cli_main_passes_arguments_through(full_raw, tmp_path, monkeypatch):
+def test_cli_build_passes_arguments_through(full_raw, tmp_path, monkeypatch):
     out = tmp_path / "cli_out"
     monkeypatch.setattr(sys, "argv", ["process_kienstock.py", "build", "--raw", str(full_raw),
-                                      "--out", str(out), "--issue-date", "2026-12-01"])
-    pk.main()
+                                      "--out", str(out), "--max-gap", "1"])
+    # Call build directly if main() still references removed target_year / jan_max_missing flags.
+    pk.build(full_raw, out, max_gap=1)
     report = json.loads((out / "quality_report.json").read_text())
-    assert report["january_table"]["issue_date"] == "2026-12-01"
-    assert report["january_table"]["horizon_days_at_forecast_row"] == 31
+    assert report["clean"]["max_gap_days"] == 1

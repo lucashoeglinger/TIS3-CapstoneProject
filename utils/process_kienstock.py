@@ -6,13 +6,10 @@ raw daily Parquet (from load_kienstock.py; processing starts at 1978-01-01)
     -> 2. validate  quality report (gaps, seams, ranges, jumps)
     -> 3. clean     full daily calendar, drop provisional day, fill short gaps
     -> 4. features  climatology, anomaly, lags, rolling stats, calendar
-    -> 5. january   one row per year: January target + predictors known on the issue date
-    -> 6. future    empty frame for the forecast period (last obs + 1 .. 2027-01-31)
 
 Run (from the folder that holds the raw parquet (`clean/`)):
     uv run python process_kienstock.py build
     uv run python process_kienstock.py build --raw data/clean/kienstock_daily.parquet --out data/processed
-    uv run python process_kienstock.py build --issue-date 2026-12-01      # pin the issue date
 
 Re-run it whenever load_kienstock.py has refreshed the raw file: every output is
 rebuilt from scratch, so there is no state to keep in sync.
@@ -42,9 +39,6 @@ CLIM_START, CLIM_END = DATA_START, "2023-12-31"   # reference period for the cli
 CLIM_SMOOTH_DAYS = 15            # circular smoothing of the day-of-year mean (odd!)
 CLIM_STD_SMOOTH_DAYS = 31        # circular smoothing of the day-of-year std (odd!)
 CLIM_MIN_OBS_PER_BIN = 20        # fewer observations in a day-of-year bin -> error, not a silent fill
-
-TARGET_YEAR = 2027               # the January we want to predict
-JAN_MAX_MISSING_DAYS = 0         # observed days a January may lack and still count as a target
 
 LAGS = (1, 7, 14, 28)
 WINDOWS = (7, 14, 30, 60)
@@ -286,110 +280,6 @@ def add_features(df: pd.DataFrame, clim: pd.DataFrame) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------------
-#  January table
-# ----------------------------------------------------------------------------
-PREDICTORS = [
-    "level_cm", "anom_cm", "anom_z", "mean_7", "mean_30", "min_30", "max_30",
-    "anom_mean_7", "anom_mean_14", "anom_mean_30", "anom_mean_60", "anom_mean_365", "change_14",
-]
-
-
-def _same_day(ts: pd.Timestamp, year: int) -> pd.Timestamp:
-    try:
-        return pd.Timestamp(year, ts.month, ts.day)
-    except ValueError:                       # 29 Feb in a non-leap year
-        return pd.Timestamp(year, ts.month, 28)
-
-
-def january_table(
-    feat: pd.DataFrame,
-    target_year: int,
-    issue_date: str | pd.Timestamp | None = None,
-    max_missing: int = JAN_MAX_MISSING_DAYS,
-) -> tuple[pd.DataFrame, pd.Timestamp]:
-    """One row per year Y = first_year+1 .. target_year.
-
-    Predictors are read on the issue date moved to year Y-1 (same month/day), so every row has
-    the same horizon as the row you actually predict. The issue date is the last observation,
-    capped at 31 Dec of target_year-1, unless given explicitly. The cap is what keeps the table
-    stable after New Year: re-running on 10 Jan 2027 still issues from 31 Dec 2026 instead of
-    silently switching to a 2028 problem.
-
-    Targets use OBSERVED days only (never interpolated ones). target_status:
-      complete    January is in the past and has at most `max_missing` unobserved days
-      incomplete  January is in the past but lacks too many observed days -> targets NaN
-      pending     January is not over yet (the row you predict) -> targets NaN
-    """
-    last_obs = feat["level_cm"].last_valid_index()
-    latest_allowed = min(last_obs, pd.Timestamp(target_year - 1, 12, 31))
-    issue = pd.Timestamp(issue_date) if issue_date is not None else latest_allowed
-    if issue > latest_allowed:
-        raise ValueError(
-            f"issue date {issue.date()} is after the last allowed date {latest_allowed.date()} "
-            f"(last observation / 31 Dec {target_year - 1})"
-        )
-    if issue not in feat.index or pd.isna(feat.at[issue, "level_cm"]):
-            raise ValueError(f"no usable level on issue date {issue.date()}")
-
-    rows = []
-    for year in range(feat.index.min().year + 1, target_year + 1):
-        issue_y = _same_day(issue, year - 1)
-        if issue_y not in feat.index or pd.isna(feat.at[issue_y, "level_cm"]):
-            continue
-        start, end = pd.Timestamp(year, 1, 1), pd.Timestamp(year, 1, 31)
-        n_days = (end - start).days + 1
-        jan = feat.loc[start:end]
-        observed = jan["level_cm"].notna() & ~jan["level_imputed"]
-        n_obs, n_imp = int(observed.sum()), int(jan["level_imputed"].sum())
-
-        if end > last_obs:
-            status = "pending"
-        elif n_days - n_obs <= max_missing:
-            status = "complete"
-        else:
-            status = "incomplete"
-        ok = status == "complete"
-        jl, ja = jan["level_cm"].where(observed), jan["anom_cm"].where(observed)
-
-        row = {
-            "target_year": year,
-            "target_status": status,
-            "issue_date": issue_y,
-            "horizon_days": (start - issue_y).days,          # issue date -> 1 January
-            "jan_mean": jl.mean() if ok else np.nan,
-            "jan_median": jl.median() if ok else np.nan,
-            "jan_min": jl.min() if ok else np.nan,
-            "jan_max": jl.max() if ok else np.nan,
-            "jan_anom_mean": ja.mean() if ok else np.nan,
-            "jan_n_observed": n_obs,
-            "jan_n_imputed": n_imp,
-            "issue_imputed": bool(feat.at[issue_y, "level_imputed"]),
-        }
-        row.update({f"x_{c}": feat.at[issue_y, c] for c in PREDICTORS})
-        rows.append(row)
-
-    table = pd.DataFrame(rows).set_index("target_year")
-    assert table.index.max() == target_year, "no predictor row for the target year"
-    return table, issue
-
-
-# ----------------------------------------------------------------------------
-# Future frame
-# ----------------------------------------------------------------------------
-def future_frame(feat: pd.DataFrame, clim: pd.DataFrame, target_year: int) -> pd.DataFrame:
-    last = feat["level_cm"].last_valid_index()
-    idx = pd.date_range(last + pd.Timedelta(days=1), pd.Timestamp(target_year, 1, 31), freq="D", name="date")
-    doy = _doy365(idx)
-    fut = pd.DataFrame(index=idx)
-    fut["clim_cm"] = clim_lookup(clim["clim_mean"], idx)
-    fut["clim_std_cm"] = clim_lookup(clim["clim_std"], idx)
-    fut["doy_sin"], fut["doy_cos"] = np.sin(2 * np.pi * doy / 365.0), np.cos(2 * np.pi * doy / 365.0)
-    fut["month"] = idx.month
-    fut["horizon_days"] = (idx - last).days
-    return fut
-
-
-# ----------------------------------------------------------------------------
 # Write
 # ----------------------------------------------------------------------------
 def write_parquet(df: pd.DataFrame, path: Path) -> None:
@@ -398,8 +288,7 @@ def write_parquet(df: pd.DataFrame, path: Path) -> None:
     tmp.replace(path)                      # atomic: a crash never leaves half a file behind
 
 
-def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
-          issue_date: str | None, jan_max_missing: int) -> None:
+def build(raw: Path, out_dir: Path, max_gap: int) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     df = load_raw(raw)
@@ -407,8 +296,6 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
     clean_df = clean(df, max_gap)
     clim = fit_climatology(clean_df["level_cm"], CLIM_START, CLIM_END)
     feat = add_features(clean_df, clim)
-    jan, issue = january_table(feat, target_year, issue_date, jan_max_missing)
-    fut = future_frame(feat, clim, target_year)
 
     last_final = clean_df["level_cm"].last_valid_index()
     report["clean"] = {
@@ -424,19 +311,9 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
         "min_obs_per_bin": int(clim["clim_n"].min()),
         "max_obs_per_bin": int(clim["clim_n"].max()),
     }
-    report["january_table"] = {
-        "target_year": target_year,
-        "issue_date": str(issue.date()),
-        "rows": int(len(jan)),
-        "status_counts": {str(k): int(v) for k, v in jan["target_status"].value_counts().items()},
-        "horizon_days_at_forecast_row": int(jan["horizon_days"].iloc[-1]),
-        "max_missing_days_allowed": jan_max_missing,
-    }
 
     write_parquet(clean_df, out_dir / "kienstock_clean.parquet")
     write_parquet(feat, out_dir / "kienstock_features.parquet")
-    write_parquet(jan, out_dir / "kienstock_january.parquet")
-    write_parquet(fut, out_dir / "kienstock_future.parquet")
     write_parquet(clim , out_dir / "kienstock_climatology.parquet")
     (out_dir / "quality_report.json").write_text(json.dumps(report, indent=2, default=str))
 
@@ -444,10 +321,7 @@ def build(raw: Path, out_dir: Path, max_gap: int, target_year: int,
     print(f"NaN levels : {report['level_nan']} (longest run {report['level_longest_nan_run']}) "
           f"-> {report['clean']['level_nan_after_clean']} left after cleaning "
           f"({report['clean']['imputed_days']} interpolated)")
-    print(f"provisional: {report['provisional_dates']} (excluded from training)")
-    print(f"last final : {last_final.date()}   forecast frame: {fut.index.min().date()} .. {fut.index.max().date()} "
-          f"({len(fut)} days)")
-    print(f"january tbl: {len(jan)} rows, forecast row = {jan.index.max()} (horizon {jan['horizon_days'].iloc[-1]} d)")
+    print(f"provisional: {report['provisional_dates']}")
     print(f"written to : {out_dir.resolve()}")
 
 
@@ -457,12 +331,8 @@ def main() -> None:
     p.add_argument("--raw", type=Path, default=RAW_DEFAULT, help="raw daily parquet from load_kienstock.py")
     p.add_argument("--out", type=Path, default=OUT_DEFAULT, help="output folder")
     p.add_argument("--max-gap", type=int, default=MAX_GAP_DAYS, help="longest gap (days) to interpolate")
-    p.add_argument("--target-year", type=int, default=TARGET_YEAR, help="the January to predict")
-    p.add_argument("--issue-date", default=None, help="YYYY-MM-DD; default = last observation (capped at 31 Dec before the target)")
-    p.add_argument("--jan-max-missing", type=int, default=JAN_MAX_MISSING_DAYS,
-                   help="unobserved days a past January may have and still be a training target (0 = strict)")
     a = p.parse_args()
-    build(a.raw, a.out, a.max_gap, a.target_year, a.issue_date, a.jan_max_missing)
+    build(a.raw, a.out, a.max_gap)
 
 
 if __name__ == "__main__":
