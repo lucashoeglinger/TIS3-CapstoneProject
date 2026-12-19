@@ -1,6 +1,8 @@
 from collections.abc import Iterator
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 import logging
+import multiprocessing as mp
 import os
 from pathlib import Path
 import time
@@ -8,6 +10,7 @@ import time
 from chronos import Chronos3Pipeline
 from neuralforecast import NeuralForecast
 from neuralforecast.models import NHITS, PatchTST, TFT
+from neuralforecast.losses.pytorch import MSE
 import numpy as np
 import pandas as pd
 import torch
@@ -91,13 +94,8 @@ def load_and_split_data(
             f"Target column '{cfg.target_col}' not found in {list(df.columns)}"
         )
 
-    # 3. Infer numeric exogenous columns automatically (excluding target, id, and ds)
-    reserved = {cfg.target_col, "unique_id", "ds", "y"}
-    exog_cols = tuple(
-        col
-        for col in df.select_dtypes(include=[np.number]).columns
-        if col not in reserved
-    )
+    # 3. Keep benchmark strictly univariate to prevent future covariate leakage
+    exog_cols: tuple[str, ...] = ()
 
     has_clim = bool(cfg.clim_col and cfg.clim_col in df.columns)
 
@@ -242,7 +240,10 @@ def run_chronos(
         batch_indices, total=n_batches, desc="Chronos batches", unit="batch"
     ):
         end = start + cfg.chronos_batch_size
-        batch_ctx = pd.concat(ctx_list[start:end], ignore_index=True)
+        batch_slices = ctx_list[start:end]
+        batch_ids = [c["unique_id"].iloc[0] for c in batch_slices]
+
+        batch_ctx = pd.concat(batch_slices, ignore_index=True)
         batch_futr = (
             pd.concat(futr_list[start:end], ignore_index=True)
             if futr_list
@@ -264,27 +265,97 @@ def run_chronos(
                 translator.translate_df(
                     c, cfg.nudge_note, prediction_length=cfg.horizon
                 )
-                for c in ctx_list[start:end]
+                for c in batch_slices
             ]
             batch_pred = pipeline.predict_df(
                 batch_ctx, text=text_ctx, **predict_kwargs
             )
         else:
             batch_pred = pipeline.predict_df(batch_ctx, **predict_kwargs)
-            if cfg.nudge_amp != 0.0:
-                batch_pred = batch_pred.groupby(
-                    "unique_id", group_keys=False
-                ).apply(lambda g: _apply_gaussian_nudge(g.copy(), cfg))
+
+            expected_rows = len(batch_slices) * cfg.horizon
+            if len(batch_pred) != expected_rows:
+                raise ValueError(
+                    f"Unexpected row count: got {len(batch_pred)}, "
+                    f"expected {expected_rows} ({len(batch_slices)} windows × {cfg.horizon} horizon)."
+                )
+
+            batch_cutoffs = [c["ds"].iloc[-1] for c in batch_slices]
+            batch_pred = batch_pred.reset_index(drop=True).copy()
+            batch_pred["unique_id"] = meta.series_id
+            batch_pred["cutoff"] = np.repeat(batch_cutoffs, cfg.horizon)
+
+        if translator is None and cfg.nudge_amp != 0.0:
+            batch_pred = batch_pred.groupby(
+                "cutoff", group_keys=False
+            ).apply(lambda g: _apply_gaussian_nudge(g.copy(), cfg))
 
         predictions.append(batch_pred)
 
     pred_df = pd.concat(predictions, ignore_index=True)
-    pred_df["cutoff"] = pred_df["unique_id"].map(cutoff_map)
-    pred_df["unique_id"] = meta.series_id
 
     elapsed = time.perf_counter() - t0
     logger.info("Chronos batched inference completed in %.1fs", elapsed)
+
+    import gc
+    del pipeline
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     return pred_df
+
+
+def _build_model(name: str, cfg: Config, exog: list[str]):
+    """Constructs a single NeuralForecast model configured for GPU throughput."""
+    common = {
+        "input_size": 365,
+        "h": cfg.horizon,
+        "max_steps": 1500,
+        "val_check_steps": 50,
+        "early_stop_patience_steps": 5,
+        "scaler_type": "robust",   # handles flood spikes better than raw values
+        "loss": MSE(),             # directly optimizes RMSE / NSE
+        "windows_batch_size": 512, # 2048 can be too smooth/under-updating on 1 series
+        "accelerator": "gpu",
+        "devices": 1,
+        "precision": "32-true",    # avoids bf16 rounding noise on small tabular regressions
+        "enable_progress_bar": False,
+        "enable_checkpointing": False,
+        "logger": False,
+    }
+    if name == "NHITS":
+        return NHITS(futr_exog_list=exog or None, **common)
+    if name == "PatchTST":
+        return PatchTST(**common)
+    if name == "TFT":
+        return TFT(futr_exog_list=exog or None, **common)
+    raise ValueError(f"Unknown model: {name}")
+
+
+def _run_single_nf_model(
+    name: str,
+    full_df: pd.DataFrame,
+    n_windows: int,
+    val_size: int,
+    cfg: Config,
+    exog: list[str],
+    freq: str | int,
+) -> tuple[str, pd.DataFrame]:
+    """Worker that fits and cross-validates one NeuralForecast model in isolation."""
+    torch.set_float32_matmul_precision("high")
+    model = _build_model(name, cfg, exog)
+    model_name = str(model)
+
+    nf = NeuralForecast(models=[model], freq=freq)
+    cv_df = nf.cross_validation(
+        df=full_df,
+        n_windows=n_windows,
+        step_size=cfg.step_size,
+        val_size=val_size,
+        refit=False,
+    )
+    return model_name, cv_df.reset_index()
 
 
 def run_neuralforecast(
@@ -294,7 +365,7 @@ def run_neuralforecast(
     cfg: Config,
     meta: DatasetMetadata,
 ) -> tuple[pd.DataFrame, list[str]]:
-    """Trains and cross-validates NeuralForecast baseline models."""
+    """Trains and cross-validates NeuralForecast baseline models in parallel."""
     t0 = time.perf_counter()
     exog = list(meta.exog_cols)
     req_cols = ["unique_id", "ds", "y", *exog]
@@ -302,45 +373,59 @@ def run_neuralforecast(
         [train_df[req_cols], val_df[req_cols], test_df[req_cols]],
         ignore_index=True,
     )
+    full_df = (
+        full_df.set_index("ds")
+        .reindex(
+            pd.date_range(full_df["ds"].min(), full_df["ds"].max(), freq=meta.freq)
+        )
+        .ffill()
+        .reset_index()
+        .rename(columns={"index": "ds"})
+    )
     n_windows = (len(test_df) - cfg.horizon) // cfg.step_size + 1
+    model_keys = ["NHITS", "PatchTST", "TFT"]
 
-    models = [
-        NHITS(
-            input_size=cfg.input_size,
-            h=cfg.horizon,
-            futr_exog_list=exog or None,
-            max_steps=cfg.max_steps,
-        ),
-        PatchTST(
-            input_size=cfg.input_size, h=cfg.horizon, max_steps=cfg.max_steps
-        ),
-        TFT(
-            input_size=cfg.input_size,
-            h=cfg.horizon,
-            futr_exog_list=exog or None,
-            max_steps=cfg.max_steps,
-        ),
-    ]
-    model_names = [str(m) for m in models]
     logger.info(
-        "Training & cross-validating NeuralForecast models %s (%d windows, max_steps=%d)...",
-        model_names,
+        "Training & cross-validating %s in parallel (%d windows, max_steps=%d)...",
+        model_keys,
         n_windows,
         cfg.max_steps,
     )
 
-    nf = NeuralForecast(models=models, freq=meta.freq)
-    cv_df = nf.cross_validation(
-        df=full_df,
-        n_windows=n_windows,
-        step_size=cfg.step_size,
-        val_size=len(val_df),
-        refit=False,
-    )
+    results: dict[str, pd.DataFrame] = {}
+    ctx = mp.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=len(model_keys), mp_context=ctx) as pool:
+        futures = {
+            pool.submit(
+                _run_single_nf_model,
+                key,
+                full_df,
+                n_windows,
+                len(val_df),
+                cfg,
+                exog,
+                meta.freq,
+            ): key
+            for key in model_keys
+        }
+        for fut in as_completed(futures):
+            model_name, cv_df = fut.result()
+            results[model_name] = cv_df
+            logger.info("Finished %s", model_name)
+
+    # Preserve original ordering and merge predictions on (unique_id, ds, cutoff, y)
+    model_names = [m for m in model_keys if m in results]
+    merged = results[model_names[0]]
+    for name in model_names[1:]:
+        merged = merged.merge(
+            results[name][["unique_id", "ds", "cutoff", name]],
+            on=["unique_id", "ds", "cutoff"],
+            how="inner",
+        )
 
     elapsed = time.perf_counter() - t0
-    logger.info("NeuralForecast completed in %.1fs", elapsed)
-    return cv_df.reset_index(), model_names
+    logger.info("NeuralForecast parallel run completed in %.1fs", elapsed)
+    return merged, model_names
 
 
 def evaluate_all_models(
@@ -352,23 +437,29 @@ def evaluate_all_models(
     meta: DatasetMetadata,
 ) -> pd.DataFrame:
     """Aligns predictions against ground truth, persistence, and optional climatology."""
+    use_clim = bool(meta.has_climatology and cfg.clim_col)
     logger.info(
         "Evaluating forecasts against persistence%s...",
-        " and climatology" if meta.has_climatology else "",
+        " and climatology" if use_clim else "",
     )
     ds_lookup = full_df.set_index("ds")
 
     pred_nf = pred_nf.copy()
     pred_nf["y_pers"] = pred_nf["cutoff"].map(ds_lookup["y"])
-    if meta.has_climatology and cfg.clim_col:
+    if use_clim:
         pred_nf["y_clim"] = pred_nf["ds"].map(ds_lookup[cfg.clim_col])
+        if pred_nf["y_clim"].isna().any():
+            logger.warning(
+                "Climatology column has NaNs; disabling climatology baseline."
+            )
+            use_clim = False
 
     nf_indexed = pred_nf.set_index(["cutoff", "ds"])
     c3_indexed = pred_c3.set_index(["cutoff", "ds"])
 
     y_true = nf_indexed["y"]
     y_pers = nf_indexed["y_pers"]
-    y_clim = nf_indexed["y_clim"] if meta.has_climatology else None
+    y_clim = nf_indexed["y_clim"] if use_clim else None
 
     scores = {
         cfg.chronos_id: evaluate_forecast(
