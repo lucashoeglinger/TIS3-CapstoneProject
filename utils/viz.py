@@ -57,6 +57,7 @@ MODEL_CLASSES = ["baseline", "statistical", "classical_ml", "neural", "meta_lear
 CLASS_COLORS = {"baseline": "#8c8c8c", "statistical": "#257de0", "classical_ml": "#f47230",
                 "neural": "#00b894", "meta_learner": "#6a4ce2"}
 LINESTYLES = ["-", "--", "-.", ":"]       # 1st, 2nd, 3rd ... model of the same class
+HATCHES = {"-": "", "--": "//", "-.": "..", ":": "xx"}   # the same for bar charts
 OBSERVED_COLOR = "#191919"
 
 METRIC_LABELS = {
@@ -358,7 +359,7 @@ def plot_leaderboard(scores: pd.DataFrame, metric: str = "mae_cm", ax=None,
     ax.set_yticks(y)
     ax.set_yticklabels(s["model"])
     ax.set_xlabel(METRIC_LABELS.get(metric, metric))
-    ax.set_title(f"{title} (same {int(s['n'].min())} days for every model)" if "n" in s else title)
+    ax.set_title(f"{title} (same {int(s['n'].min())} forecast cases for every model)" if "n" in s else title)
     return fig
 
 
@@ -394,27 +395,32 @@ def plot_class_improvement(scores: pd.DataFrame, metric: str = "mae_cm",
 
 def plot_forecast_vs_actual(preds: pd.DataFrame, clean: pd.DataFrame, target_year: int | None = None,
                             models=None, history_days: int = 45, ax=None,
-                            title: str = "Forecast vs actual") -> plt.Figure:
-    """Each model's forecast curve over the observed level (and the weeks before)."""
+                            title: str = "Forecast vs actual", issue_date=None) -> plt.Figure:
+    """Each model's forecast curve over the observed level (and the weeks before), for ONE
+    forecast: pass `issue_date` when a year has several (e.g. the winter backtest)."""
     p = check_predictions(preds)
-    if target_year is None:
-        if p["target_year"].nunique() > 1:
-            raise ValueError(f"predictions cover several years {sorted(p['target_year'].unique())}; pick target_year")
-        target_year = int(p["target_year"].iloc[0])
-    p = p[p["target_year"] == target_year]
+    if issue_date is not None:
+        p = p[p["issue_date"] == pd.Timestamp(issue_date).normalize()]
+    elif target_year is None and p["target_year"].nunique() > 1:
+        raise ValueError(f"predictions cover several years {sorted(p['target_year'].unique())}; pick target_year")
+    if target_year is not None:
+        p = p[p["target_year"] == target_year]
     if models is not None:
         p = p[p["model"].isin(list(models))]
+    if p.empty or p["issue_date"].nunique() != 1:
+        raise ValueError("choose one forecast issue date (issue_date=...)")
+    issue = p["issue_date"].iloc[0]
     fig, ax = _fig_ax(ax)
     start, end = p["date"].min(), p["date"].max()
     obs = observed_level(clean).loc[start - pd.Timedelta(days=history_days):end]
     ax.plot(obs.index, obs, color=OBSERVED_COLOR, linewidth=2.5, label="Observed")
-    ax.axvline(p["issue_date"].max(), color="grey", linestyle=":", linewidth=1)
+    ax.axvline(issue, color="grey", linestyle=":", linewidth=1)
     for model, color, ls in _model_styles(p):
         g = p[p["model"] == model].sort_values("date")
         ax.plot(g["date"], g["y_pred"], color=color, linestyle=ls, label=model)
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
     ax.set_ylabel("Water level (cm)")
-    ax.set_title(f"{title}, January {target_year} (dotted line = issue date)")
+    ax.set_title(f"{title}, issued {issue:%d %b %Y} (dotted line)")
     ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=9)
     return fig
 
@@ -449,7 +455,7 @@ def plot_error_by_regime(preds: pd.DataFrame, metric: str = "mae_cm", models=Non
     p = common_cases(preds)
     if models is not None:
         p = p[p["model"].isin(list(models))]
-    q_lo, q_hi = p["y_true"].quantile([0.1, 0.9])
+    q_lo, q_hi = p.drop_duplicates("date")["y_true"].quantile([0.1, 0.9])   # one value per day
     regimes = {f"Low (<= {q_lo:.0f} cm)": p["y_true"] <= q_lo,
                "Normal": (p["y_true"] > q_lo) & (p["y_true"] < q_hi),
                f"High (>= {q_hi:.0f} cm)": p["y_true"] >= q_hi}
@@ -460,7 +466,7 @@ def plot_error_by_regime(preds: pd.DataFrame, metric: str = "mae_cm", models=Non
         g = p["model"] == model
         vals = [fn(p.loc[g & m, "y_true"], p.loc[g & m, "y_pred"]) for m in regimes.values()]
         ax.bar(np.arange(3) - 0.4 + width * (i + 0.5), vals, width=width, color=color,
-               edgecolor="white", hatch="" if ls == "-" else "//", label=model)
+               edgecolor="white", hatch=HATCHES[ls], label=model)
     ax.set_xticks(np.arange(3))
     ax.set_xticklabels(list(regimes))
     ax.set_ylabel(METRIC_LABELS.get(metric, metric))
@@ -477,13 +483,20 @@ def plot_backtest_heatmap(preds: pd.DataFrame, metric: str = "mae_cm", ax=None,
     grid = s.pivot_table(index="model", columns="target_year", values=metric)
     grid = grid.loc[[m for m, _, _ in _model_styles(s) if m in grid.index]]
     fig, ax = _fig_ax(ax, (max(6, 0.7 * grid.shape[1] + 3), 0.5 * len(grid) + 1.8))
-    im = ax.imshow(grid.to_numpy(), aspect="auto", cmap="Blues" if metric in LOWER_IS_BETTER else "Blues_r")
+    if metric == "bias_cm":      # colour by the size of the bias, keep the sign in the text
+        im = ax.imshow(grid.abs().to_numpy(), aspect="auto", cmap="Blues")
+    else:
+        im = ax.imshow(grid.to_numpy(), aspect="auto", cmap="Blues" if metric in LOWER_IS_BETTER else "Blues_r")
     ax.grid(False)
     ax.set_xticks(range(grid.shape[1]), grid.columns)
     ax.set_yticks(range(len(grid)), grid.index)
+    fmt = ".0f" if metric.endswith("_cm") else ".2f"
     for i in range(grid.shape[0]):
         for j in range(grid.shape[1]):
-            ax.text(j, i, f"{grid.iat[i, j]:.0f}", ha="center", va="center", fontsize=8)
+            v = abs(grid.iat[i, j]) if metric == "bias_cm" else grid.iat[i, j]
+            dark = im.norm(v) > 0.6 if metric in LOWER_IS_BETTER | {"bias_cm"} else im.norm(v) < 0.4
+            ax.text(j, i, format(grid.iat[i, j], fmt), ha="center", va="center", fontsize=8,
+                    color="white" if dark else "black")
     fig.colorbar(im, ax=ax, label=METRIC_LABELS.get(metric, metric))
     ax.set_title(title)
     return fig
@@ -492,7 +505,8 @@ def plot_backtest_heatmap(preds: pd.DataFrame, metric: str = "mae_cm", ax=None,
 def evaluation_report(preds: pd.DataFrame, clean: pd.DataFrame, out_dir: str | Path,
                       metric: str = "mae_cm", select_by: pd.DataFrame | None = None) -> pd.DataFrame:
     """Write the main evaluation plots and scores.csv to `out_dir`; returns the scores.
-    Pass `select_by` = validation scores for the class comparison (see plot_class_improvement)."""
+    Pass `select_by` = validation scores for the class comparison (see plot_class_improvement).
+    The forecast-vs-actual plot shows the latest forecast (latest issue date)."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     scores = score_models(preds)
@@ -502,7 +516,7 @@ def evaluation_report(preds: pd.DataFrame, clean: pd.DataFrame, out_dir: str | P
         "class_improvement": plot_class_improvement(scores, metric, select_by=select_by),
         "error_by_horizon": plot_error_by_horizon(preds, "rmse" if metric == "rmse_cm" else "mae"),
         "error_by_regime": plot_error_by_regime(preds, metric if metric in ("mae_cm", "rmse_cm") else "mae_cm"),
-        "forecast_vs_actual": plot_forecast_vs_actual(preds, clean, int(preds["target_year"].max())),
+        "forecast_vs_actual": plot_forecast_vs_actual(preds, clean, issue_date=preds["issue_date"].max()),
     }
     if preds["target_year"].nunique() > 1:
         figs["backtest_heatmap"] = plot_backtest_heatmap(preds, metric)

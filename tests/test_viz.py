@@ -256,6 +256,18 @@ def test_plot_argument_errors(data):
         viz.plot_error_by_horizon(p, metric="mse")
 
 
+def test_forecast_plot_needs_one_issue_date(data):
+    p = data["preds"]
+    p = p.drop(columns="horizon_days")
+    two = pd.concat([p, p.assign(issue_date=p["issue_date"] - pd.Timedelta(days=14))])
+    with pytest.raises(ValueError, match="one forecast issue date"):
+        viz.plot_forecast_vs_actual(two, data["clean"], target_year=2026)
+    issue = data["issues"][2026]
+    fig = viz.plot_forecast_vs_actual(two, data["clean"], issue_date=issue, models=["LSTM"])
+    assert len(fig.axes[0].lines[-1].get_xdata()) == 31       # the LSTM curve: one forecast, 31 days
+    plt.close(fig)
+
+
 def test_import_does_not_change_global_style():
     import importlib
     before = dict(plt.rcParams)
