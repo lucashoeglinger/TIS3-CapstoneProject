@@ -185,6 +185,28 @@ def test_january_summary_skips_incomplete_januaries(data):
     assert j.loc[2026, "jan_mean"] == pytest.approx(data["clean"].loc["2026-01", "level_cm"].mean())
 
 
+def test_model_with_other_issue_date_shares_no_case(data):
+    p = data["preds"].drop(columns=["y_true", "clim_cm", "pers_cm", "horizon_days"])
+    shifted = p[p["model"] == "Persistence"].assign(model="Late", issue_date=lambda d: d["issue_date"] + pd.Timedelta(days=1))
+    both = pd.concat([p[p["model"] == "Climatology"], shifted])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(ValueError, match="same issue date"):
+            viz.common_cases(viz.add_truth(both, data["clean"]))
+
+
+def test_several_origins_per_winter_are_separate_cases(data):
+    p = data["preds"]
+    one = p[p["model"].isin(["Climatology", "Persistence"])].drop(columns=["y_true", "clim_cm", "pers_cm", "horizon_days"])
+    two = one.assign(issue_date=lambda d: d["issue_date"] - pd.Timedelta(days=14))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        both = viz.add_truth(pd.concat([one, two]), data["clean"])
+        s = viz.score_models(both, by="target_year")
+    assert (s["n"] <= 62).all() and (s["n"] > 31).any()
+    assert (s["n_submitted"] == 62).all()
+
+
 # ----------------------------------------------------------------------------
 # Plot smoke tests
 # ----------------------------------------------------------------------------

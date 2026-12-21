@@ -19,7 +19,8 @@ Predictions table (long format, one row per model and forecast day)::
     model_class  str         one of CLASS_COLORS (baseline, statistical, classical_ml,
                              neural, meta_learner)
     y_pred       float       predicted level_cm
-    target_year  int         optional, derived from `date` if missing
+    target_year  int         optional, derived from `date` if missing (a winter backtest
+                             with several origins sets it to the January it belongs to)
     horizon_days int         optional, derived as date - issue_date if missing
 
 Backtest rules (enforced by ``add_truth`` / ``score_models``):
@@ -28,7 +29,8 @@ Backtest rules (enforced by ``add_truth`` / ``score_models``):
 * the climatology and persistence references are rebuilt per issue date from data
   that was observed by then, so no fold sees its own January
 * only really observed days are scored (interpolated / provisional days are skipped)
-* every model is scored on the same set of days (the days all models forecast)
+* every model is scored on the same cases: the same (issue_date, date) pairs, so a
+  model that used a different origin cannot be compared by accident
 
 Typical use::
 
@@ -301,10 +303,12 @@ def check_predictions(preds: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("a model is listed under more than one model_class")
     out["y_pred"] = pd.to_numeric(out["y_pred"], errors="raise").astype("float64")
 
-    year = out["date"].dt.year
-    if "target_year" in out and not out["target_year"].eq(year).all():
-        raise ValueError("target_year must be the year of `date`")
-    out["target_year"] = year
+    if "target_year" in out:
+        if out["target_year"].isna().any():
+            raise ValueError("target_year must not be empty")
+        out["target_year"] = out["target_year"].astype(int)
+    else:
+        out["target_year"] = out["date"].dt.year
 
     if "issue_date" in out:
         out["issue_date"] = pd.to_datetime(out["issue_date"]).dt.normalize()
@@ -314,16 +318,14 @@ def check_predictions(preds: pd.DataFrame) -> pd.DataFrame:
         if "horizon_days" in out and not out["horizon_days"].eq(lead).all():
             raise ValueError("horizon_days does not match date - issue_date")
         out["horizon_days"] = lead
-        if out.groupby(["model", "target_year"])["issue_date"].nunique().gt(1).any():
-            raise ValueError("one model has several issue dates for the same target year")
     elif "horizon_days" not in out:
         warnings.warn("no issue_date column: horizon_days counted from each model's first "
                       "forecast day, which is NOT comparable across models", stacklevel=2)
         first = out.groupby(["model", "target_year"])["date"].transform("min")
         out["horizon_days"] = (out["date"] - first).dt.days + 1
 
-    if out.duplicated(["model", "date"]).any():
-        raise ValueError("duplicate rows for the same model and date")
+    if out.duplicated(["model", *_case_keys(out)]).any():
+        raise ValueError("duplicate rows for the same model, issue date and date")
     return out
 
 
@@ -350,9 +352,15 @@ def add_truth(preds: pd.DataFrame, clean: pd.DataFrame, clim: pd.DataFrame | Non
     return out
 
 
+def _case_keys(preds: pd.DataFrame) -> list[str]:
+    """What one forecast case is: a (issue_date, date) pair, or only the date without issue dates."""
+    return ["issue_date", "date"] if "issue_date" in preds else ["date"]
+
+
 def common_cases(preds: pd.DataFrame) -> pd.DataFrame:
-    """Keep only days that have an observation AND a finite forecast from every model,
-    so all models are scored on exactly the same cases."""
+    """Keep only cases (issue_date, date) that have an observation AND a finite forecast
+    from every model, so all models are scored on exactly the same cases. A model that
+    was issued on another day than the others shares no case with them."""
     if "y_true" not in preds:
         raise ValueError("call add_truth(...) first")
     ok = preds["y_true"].notna() & np.isfinite(preds["y_pred"])
@@ -360,26 +368,28 @@ def common_cases(preds: pd.DataFrame) -> pd.DataFrame:
     dead = [m for m in models if not ok[preds["model"] == m].any()]
     if dead:
         raise ValueError(f"no usable (observed and finite) forecast days for {dead}")
+    keys = _case_keys(preds)
     valid = preds[ok]
-    per_day = valid.groupby("date")["model"].nunique()
-    shared = per_day.index[per_day == len(models)]
-    out = valid[valid["date"].isin(shared)]
+    per_case = valid.groupby(keys)["model"].nunique()
+    shared = per_case.index[per_case == len(models)]
+    out = valid[valid.set_index(keys).index.isin(shared)]
     if out.empty:
-        raise ValueError("no day has an observation and a forecast from every model")
-    dropped = int(len(preds["date"].unique()) - len(shared))
+        raise ValueError("no case (issue date, day) has an observation and a forecast from "
+                         "every model - did all models use the same issue date?")
+    dropped = int(preds[keys].drop_duplicates().shape[0] - len(shared))
     if dropped:
-        warnings.warn(f"{dropped} forecast day(s) left out: not observed yet, or missing "
-                      "from at least one model", stacklevel=2)
+        warnings.warn(f"{dropped} forecast case(s) left out: not observed yet, or missing "
+                      "from at least one model (or issued on another day)", stacklevel=2)
     return out
 
 
 def score_models(preds: pd.DataFrame, by: str | list[str] | None = None) -> pd.DataFrame:
     """One row per model (and per `by`, e.g. "target_year") with all metrics of
     ``scoring.evaluate_forecast`` on the common cases, plus ``model_class``,
-    ``n_submitted`` (rows the model handed in) and ``n`` (days actually scored)."""
-    submitted = preds.groupby("model").size()
+    ``n_submitted`` (rows the model handed in, per the same keys) and ``n`` (cases scored)."""
     cases = common_cases(preds)
     keys = ["model"] + ([by] if isinstance(by, str) else list(by or []))
+    submitted = preds.groupby(keys).size()
     rows = []
     for key, g in cases.groupby(keys, sort=False):
         key = key if isinstance(key, tuple) else (key,)
@@ -390,7 +400,7 @@ def score_models(preds: pd.DataFrame, by: str | list[str] | None = None) -> pd.D
             y_pers=g["pers_cm"] if "pers_cm" in g else None,
         )
         rows.append({**dict(zip(keys, key)), "model_class": g["model_class"].iloc[0],
-                     "n_submitted": int(submitted[key[0]]), **res.to_dict()})
+                     "n_submitted": int(submitted[key if len(key) > 1 else key[0]]), **res.to_dict()})
     return pd.DataFrame(rows)
 
 
@@ -895,10 +905,15 @@ def evaluation_report(
     preds: pd.DataFrame,
     clean: pd.DataFrame,
     out_dir: str | Path,
-    metric: str = "rmse_cm",
+    metric: str = "mae_cm",
     label: str | None = None,
+    select_by: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Write every evaluation plot plus scores.csv to `out_dir`; returns the scores.
+
+    `metric` is used by every chart that ranks or colours models (MAE by default, the main
+    measure of the project). Pass `select_by` = validation scores so the class comparison
+    picks each class's model on validation, not on the data it shows.
 
     `label` (e.g. "SIMULATED") is added to every title and file name and as a column
     in scores.csv, so demo output can never be mistaken for results."""
@@ -913,15 +928,21 @@ def evaluation_report(
     last_year = int(preds["target_year"].max()) if "target_year" in preds else None
     figs = {
         "leaderboard": plot_leaderboard(scores, metric, title="Model leaderboard" + tag),
-        "class_improvement": plot_class_improvement(scores, metric, title="Forecast error by model class" + tag),
-        "error_by_horizon": plot_error_by_horizon(preds, title="Error by forecast horizon" + tag),
-        "error_by_regime": plot_error_by_regime(preds, title="Error at low, normal and high water" + tag),
+        "class_improvement": plot_class_improvement(scores, metric, select_by=select_by,
+                                                    title="Forecast error by model class" + tag),
+        "error_by_horizon": plot_error_by_horizon(preds, metric=metric.removesuffix("_cm") if metric
+                                                  in ("mae_cm", "rmse_cm") else "mae",
+                                                  title="Error by forecast horizon" + tag),
+        "error_by_regime": plot_error_by_regime(preds, metric=metric if metric in ("mae_cm", "rmse_cm")
+                                                else "mae_cm",
+                                                title="Error at low, normal and high water" + tag),
         "residuals": plot_residuals(preds, title="Forecast errors per model" + tag),
         "forecast_vs_actual": plot_forecast_vs_actual(preds, clean, target_year=last_year,
                                                       title="Forecast vs actual" + tag),
     }
     if preds["date"].dt.year.nunique() > 1:
-        figs["backtest_heatmap"] = plot_backtest_heatmap(preds, title="Backtest: error per model and January" + tag)
+        figs["backtest_heatmap"] = plot_backtest_heatmap(preds, metric=metric,
+                                                         title="Backtest: error per model and January" + tag)
     for name, fig in figs.items():
         save_figure(fig, out_dir / f"{prefix}{name}.png")
         plt.close(fig)
