@@ -24,7 +24,7 @@ Predictions table (long format, one row per model and forecast day)::
 
 Backtest rules (enforced by ``add_truth`` / ``score_models``):
 
-* lead time is always counted from ``issue_date`` (1 Jan from a 3 Dec issue = 29 days)
+* lead time is always counted from ``issue_date`` (1 Jan from a 30 Dec issue = 2 days)
 * the climatology and persistence references are rebuilt per issue date from data
   that was observed by then, so no fold sees its own January
 * only really observed days are scored (interpolated / provisional days are skipped)
@@ -34,7 +34,7 @@ Typical use::
 
     from utils import viz
     data = viz.load_processed()
-    issues = viz.issue_dates(data["january"], range(2017, 2027))
+    issues = viz.issue_dates(range(2017, 2027))       # 30 Dec of the year before
     preds = pd.concat([my_predictions, viz.baseline_predictions(data["clean"], issues)])
     preds = viz.add_truth(preds, data["clean"])
     scores = viz.score_models(preds)
@@ -62,6 +62,9 @@ except ImportError:  # pragma: no cover
 
 ROOT = Path(__file__).resolve().parent.parent
 PROCESSED = ROOT / "data" / "processed"
+
+TARGET_YEAR = 2027                # the January we forecast
+ISSUE_MONTH_DAY = (12, 30)        # forecast origin: 30 Dec (submission on 31 Dec)
 
 _doy365 = prep._doy365
 
@@ -171,7 +174,7 @@ def save_figure(fig: plt.Figure, path: str | Path, dpi: int = 200) -> Path:
 def load_processed(folder: str | Path = PROCESSED) -> dict[str, pd.DataFrame]:
     """Read every kienstock_*.parquet in the processed folder.
 
-    Returns a dict with keys like "clean", "features", "january", "climatology", "future".
+    Returns a dict with keys like "clean", "features", "climatology", "anomalies".
     """
     folder = Path(folder)
     out = {}
@@ -197,16 +200,18 @@ def observed_level(clean: pd.DataFrame) -> pd.Series:
     return level
 
 
-def issue_dates(january: pd.DataFrame, years: Iterable[int]) -> dict[int, pd.Timestamp]:
-    """{target_year: issue_date} from the January table, so backtests use the same
-    lead time as the real 2027 forecast."""
-    return {int(y): pd.Timestamp(january.at[y, "issue_date"]).normalize() for y in years}
+def issue_dates(
+    years: Iterable[int], month_day: tuple[int, int] = ISSUE_MONTH_DAY
+) -> dict[int, pd.Timestamp]:
+    """{target_year: issue_date} with the issue date on `month_day` of the year before
+    (default 30 Dec), so backtests use the same lead times as the real 2027 forecast."""
+    return {int(y): pd.Timestamp(int(y) - 1, *month_day) for y in years}
 
 
 def _as_issue_map(issues: Mapping[int, object] | Iterable[int]) -> dict[int, pd.Timestamp]:
     if isinstance(issues, Mapping):
         return {int(y): pd.Timestamp(d).normalize() for y, d in issues.items()}
-    return {int(y): pd.Timestamp(int(y) - 1, 12, 31) for y in issues}  # default: 31 Dec
+    return issue_dates(issues)  # default: 30 Dec of the year before
 
 
 def fold_climatology(clean: pd.DataFrame, issue: object) -> pd.DataFrame:
@@ -232,7 +237,7 @@ def baseline_predictions(
     """Two honest reference forecasts per target January, in the predictions format.
 
     `issues` is {target_year: issue_date} (see ``issue_dates``) or a list of years
-    (then the issue date is 31 Dec of the year before).
+    (then the issue date is 30 Dec of the year before).
 
     * Climatology   day-of-year mean, fitted only on data observed by the issue date
     * Persistence   last really observed level on or before the issue date, for all 31 days
@@ -527,15 +532,34 @@ def plot_anomaly_heatmap(
     return fig
 
 
+def january_summary(clean: pd.DataFrame, max_missing: int = 0) -> pd.DataFrame:
+    """One row per year with the mean, min and max of the really observed January level.
+
+    Interpolated and provisional days do not count. A January with more than
+    `max_missing` unobserved days (or one that is not over yet) gets NaN statistics."""
+    level = observed_level(clean)
+    jan = level[level.index.month == 1]
+    g = jan.groupby(jan.index.year)
+    out = g.agg(["mean", "min", "max"]).add_prefix("jan_")
+    out["jan_n_observed"] = g.count()
+    out.loc[31 - out["jan_n_observed"] > max_missing, ["jan_mean", "jan_min", "jan_max"]] = np.nan
+    out.index.name = "year"
+    return out
+
+
 @_styled
 def plot_january_history(
-    january: pd.DataFrame,
+    clean: pd.DataFrame,
     ax: plt.Axes | None = None,
     title: str | None = "January water level, year by year",
 ) -> plt.Figure:
-    """Mean January level per year with its min-max range (the thing we forecast)."""
+    """Mean January level per year with its min-max range (the thing we forecast).
+
+    `clean` is the cleaned daily data (``kienstock_clean.parquet``); a table from
+    ``january_summary`` works too."""
     fig, ax = _fig_ax(ax)
-    j = january.dropna(subset=["jan_mean"])
+    j = clean if "jan_mean" in clean else january_summary(clean)
+    j = j.dropna(subset=["jan_mean"])
     ax.vlines(j.index, j["jan_min"], j["jan_max"], color=BAND_COLOR, linewidth=6, label="January min to max")
     ax.plot(j.index, j["jan_mean"], "o-", color=PALETTE[0], markersize=5, linewidth=1.5,
             label="January mean")

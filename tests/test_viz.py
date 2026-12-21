@@ -35,15 +35,12 @@ def data():
     clean = _make_clean()
     clim = prep.fit_climatology(clean["level_cm"], prep.CLIM_START, prep.CLIM_END)
     features = prep.add_features(clean, clim)
-    jan = clean[clean.index.month == 1]["level_cm"].groupby(lambda d: d.year).agg(["mean", "min", "max"])
-    january = jan.rename(columns=lambda c: f"jan_{c}")
-    january["issue_date"] = [pd.Timestamp(y - 1, 12, 3) for y in january.index]
-    issues = viz.issue_dates(january, YEARS)
+    issues = viz.issue_dates(YEARS, month_day=(12, 3))   # early origin: long leads, more to test
     preds = pd.concat([viz.demo_predictions(clean, clim, issues), viz.baseline_predictions(clean, issues)])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         preds = viz.add_truth(preds, clean)
-    return {"clean": clean, "clim": clim, "features": features, "january": january,
+    return {"clean": clean, "clim": clim, "features": features,
             "issues": issues, "preds": preds}
 
 
@@ -177,6 +174,17 @@ def test_leaderboard_puts_best_on_top():
     plt.close(fig)
 
 
+def test_issue_dates_default_to_30_december():
+    assert viz.issue_dates([2027]) == {2027: pd.Timestamp("2026-12-30")}
+
+
+def test_january_summary_skips_incomplete_januaries(data):
+    j = viz.january_summary(data["clean"])
+    assert np.isnan(j.at[2025, "jan_mean"])            # one interpolated day in Jan 2025
+    assert j.at[2025, "jan_n_observed"] == 30
+    assert j.loc[2026, "jan_mean"] == pytest.approx(data["clean"].loc["2026-01", "level_cm"].mean())
+
+
 # ----------------------------------------------------------------------------
 # Plot smoke tests
 # ----------------------------------------------------------------------------
@@ -185,7 +193,8 @@ def test_data_plots(data):
     _ok(viz.plot_climatology(data["clim"], data["clean"], years=[2025, 2026]))
     _ok(viz.plot_anomaly(data["features"]))
     _ok(viz.plot_anomaly_heatmap(data["features"]))
-    _ok(viz.plot_january_history(data["january"]))
+    _ok(viz.plot_january_history(data["clean"]))
+    _ok(viz.plot_january_history(viz.january_summary(data["clean"])))
 
 
 def test_evaluation_plots(data):
