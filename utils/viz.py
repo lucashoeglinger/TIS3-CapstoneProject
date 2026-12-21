@@ -12,7 +12,7 @@ All models hand in their forecasts in the same long table (one row per model and
     y_pred       predicted level in cm
     target_year  optional, the January the forecast belongs to (default: year of `date`)
 
-Rules for a fair comparison (lecture 4):
+Rules for a fair comparison:
 
 * the lead time is counted from ``issue_date`` (1 Jan from a 30 Dec issue = 2 days)
 * the climatology and persistence baselines only use data observed by the issue date
