@@ -20,6 +20,22 @@ YEARS = [2024, 2025, 2026]
 IMPUTED_JAN_DAY = pd.Timestamp("2025-01-10")
 
 
+def _fake_models(clean, clim, issues) -> pd.DataFrame:
+    """Two made-up 'models' so every plot has more than the baselines to show
+    (test only): a noisy climatology and a 50/50 mix of climatology and persistence."""
+    rng = np.random.default_rng(1)
+    rows = []
+    for year, issue in issues.items():
+        dates = pd.date_range(f"{year}-01-01", f"{year}-01-31")
+        c = viz.clim_for_dates(viz.fold_climatology(clean, issue), dates).to_numpy()
+        base = pd.DataFrame({"date": dates, "issue_date": issue, "target_year": year})
+        rows.append(base.assign(model="Noisy clim", model_class="classical_ml",
+                                y_pred=c + rng.normal(0, 10, len(dates))))
+        rows.append(base.assign(model="LSTM", model_class="neural",
+                                y_pred=0.5 * c + 0.5 * viz.last_observed(clean, issue)))
+    return pd.concat(rows, ignore_index=True)
+
+
 def _make_clean(seed: int = 0) -> pd.DataFrame:
     idx = pd.date_range("1976-01-01", "2026-12-31", freq="D", name="date")
     rng = np.random.default_rng(seed)
@@ -34,13 +50,12 @@ def _make_clean(seed: int = 0) -> pd.DataFrame:
 def data():
     clean = _make_clean()
     clim = prep.fit_climatology(clean["level_cm"], prep.CLIM_START, prep.CLIM_END)
-    features = prep.add_features(clean, clim)
     issues = viz.issue_dates(YEARS, month_day=(12, 3))   # early origin: long leads, more to test
-    preds = pd.concat([viz.demo_predictions(clean, clim, issues), viz.baseline_predictions(clean, issues)])
+    preds = pd.concat([_fake_models(clean, clim, issues), viz.baseline_predictions(clean, issues)])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         preds = viz.add_truth(preds, clean)
-    return {"clean": clean, "clim": clim, "features": features,
+    return {"clean": clean, "clim": clim,
             "issues": issues, "preds": preds}
 
 
@@ -79,14 +94,14 @@ def test_check_predictions_rejects_bad_input():
         viz.check_predictions(pd.DataFrame({"date": [], "model": []}))
     row = {"date": ["2026-01-01"], "model": ["m"], "y_pred": [1.0]}
     with pytest.raises(ValueError, match="unknown model_class"):
-        viz.check_predictions(pd.DataFrame({**row, "model_class": ["magic"]}))
+        viz.check_predictions(pd.DataFrame({**row, "model_class": ["magic"], "issue_date": ["2025-12-30"]}))
     with pytest.raises(ValueError, match="after its issue_date"):
         viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"], "issue_date": ["2026-01-05"]}))
     with pytest.raises(ValueError, match="horizon_days"):
         viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"],
                                             "issue_date": ["2025-12-31"], "horizon_days": [5]}))
-    with pytest.warns(UserWarning, match="NOT comparable"):
-        viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"]}))
+    with pytest.raises(ValueError, match="issue_date"):
+        viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"]}))   # no issue_date
 
 
 def test_persistence_uses_last_really_observed_day(data):
@@ -131,7 +146,6 @@ def test_missing_forecast_day_is_dropped_for_every_model(data):
         scores = viz.score_models(holey)
     assert scores["n"].nunique() == 1
     assert scores["n"].iloc[0] == 31 * len(YEARS) - 2
-    assert scores.set_index("model").at["LSTM", "n_submitted"] == 31 * len(YEARS) - 1
 
 
 def test_all_nan_model_raises(data):
@@ -151,7 +165,7 @@ def test_single_model_scores(data):
 def test_score_models_has_both_skill_scores(data):
     s = _quiet(viz.score_models, data["preds"]).set_index("model")
     assert s.at["Climatology", "ss_clim_rmse"] == pytest.approx(0.0)
-    assert {"ss_pers_rmse", "n_submitted", "model_class"} <= set(s.columns)
+    assert {"ss_pers_rmse", "model_class"} <= set(s.columns)
 
 
 def test_best_first_ranking_rules():
@@ -167,7 +181,7 @@ def test_best_first_ranking_rules():
 def test_leaderboard_puts_best_on_top():
     s = pd.DataFrame({"model": ["worse", "better"], "model_class": ["baseline", "neural"],
                       "rmse_cm": [20.0, 10.0], "n": [31, 31]})
-    fig = viz.plot_leaderboard(s)
+    fig = viz.plot_leaderboard(s, metric="rmse_cm")
     labels = [t.get_text() for t in fig.axes[0].get_yticklabels()]
     ticks = fig.axes[0].get_yticks()
     assert labels[int(np.argmax(ticks))] == "better"
@@ -204,7 +218,6 @@ def test_several_origins_per_winter_are_separate_cases(data):
         both = viz.add_truth(pd.concat([one, two]), data["clean"])
         s = viz.score_models(both, by="target_year")
     assert (s["n"] <= 62).all() and (s["n"] > 31).any()
-    assert (s["n_submitted"] == 62).all()
 
 
 # ----------------------------------------------------------------------------
@@ -213,8 +226,6 @@ def test_several_origins_per_winter_are_separate_cases(data):
 def test_data_plots(data):
     _ok(viz.plot_series(data["clean"]))
     _ok(viz.plot_climatology(data["clim"], data["clean"], years=[2025, 2026]))
-    _ok(viz.plot_anomaly(data["features"]))
-    _ok(viz.plot_anomaly_heatmap(data["features"]))
     _ok(viz.plot_january_history(data["clean"]))
     _ok(viz.plot_january_history(viz.january_summary(data["clean"])))
 
@@ -233,7 +244,6 @@ def test_evaluation_plots(data):
         _ok(viz.plot_error_by_horizon(p))
         _ok(viz.plot_error_by_horizon(p, metric="rmse"))
         _ok(viz.plot_error_by_regime(p))
-        _ok(viz.plot_residuals(p))
         _ok(viz.plot_backtest_heatmap(p))
         _ok(viz.plot_backtest_heatmap(p, metric="bias_cm"))
 
@@ -241,7 +251,7 @@ def test_evaluation_plots(data):
 def test_plot_argument_errors(data):
     p = data["preds"]
     with pytest.raises(ValueError, match="pick target_year"):
-        viz.plot_forecast_vs_actual(p)
+        viz.plot_forecast_vs_actual(p, data["clean"])
     with pytest.raises(ValueError, match="'mae' or 'rmse'"):
         viz.plot_error_by_horizon(p, metric="mse")
 
@@ -253,9 +263,7 @@ def test_import_does_not_change_global_style():
     assert dict(plt.rcParams) == before
 
 
-def test_evaluation_report_labels_files(data, tmp_path):
-    _quiet(viz.evaluation_report, data["preds"], data["clean"], tmp_path, label="SIMULATED")
-    assert (tmp_path / "simulated_scores.csv").exists()
-    assert (tmp_path / "simulated_leaderboard.png").exists()
-    assert (tmp_path / "simulated_backtest_heatmap.png").exists()
-    assert pd.read_csv(tmp_path / "simulated_scores.csv")["label"].eq("SIMULATED").all()
+def test_evaluation_report_writes_files(data, tmp_path):
+    _quiet(viz.evaluation_report, data["preds"], data["clean"], tmp_path)
+    for name in ["scores.csv", "leaderboard.png", "error_by_horizon.png", "backtest_heatmap.png"]:
+        assert (tmp_path / name).exists()
