@@ -97,9 +97,6 @@ def test_check_predictions_rejects_bad_input():
         viz.check_predictions(pd.DataFrame({**row, "model_class": ["magic"], "issue_date": ["2025-12-30"]}))
     with pytest.raises(ValueError, match="after its issue_date"):
         viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"], "issue_date": ["2026-01-05"]}))
-    with pytest.raises(ValueError, match="horizon_days"):
-        viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"],
-                                            "issue_date": ["2025-12-31"], "horizon_days": [5]}))
     with pytest.raises(ValueError, match="issue_date"):
         viz.check_predictions(pd.DataFrame({**row, "model_class": ["neural"]}))   # no issue_date
 
@@ -151,7 +148,7 @@ def test_missing_forecast_day_is_dropped_for_every_model(data):
 def test_all_nan_model_raises(data):
     p = data["preds"].copy()
     p.loc[p["model"] == "LSTM", "y_pred"] = np.nan
-    with pytest.raises(ValueError, match="LSTM"):
+    with pytest.raises(ValueError, match="no day is observed"):
         _quiet(viz.score_models, p)
 
 
@@ -205,7 +202,7 @@ def test_model_with_other_issue_date_shares_no_case(data):
     both = pd.concat([p[p["model"] == "Climatology"], shifted])
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        with pytest.raises(ValueError, match="same issue date"):
+        with pytest.raises(ValueError, match="same issue dates"):
             viz.common_cases(viz.add_truth(both, data["clean"]))
 
 
@@ -227,7 +224,6 @@ def test_data_plots(data):
     _ok(viz.plot_series(data["clean"]))
     _ok(viz.plot_climatology(data["clim"], data["clean"], years=[2025, 2026]))
     _ok(viz.plot_january_history(data["clean"]))
-    _ok(viz.plot_january_history(viz.january_summary(data["clean"])))
 
 
 def test_evaluation_plots(data):
@@ -240,7 +236,7 @@ def test_evaluation_plots(data):
         _ok(viz.plot_leaderboard(s, metric="bias_cm"))
         _ok(viz.plot_class_improvement(s))
         _ok(viz.plot_class_improvement(s, metric="kge", select_by=viz.score_models(p[p["target_year"] < 2026])))
-        _ok(viz.plot_forecast_vs_actual(p, data["clean"], target_year=2026))
+        _ok(viz.plot_forecast_vs_actual(p, data["clean"], issue_date=data["issues"][2026]))
         _ok(viz.plot_error_by_horizon(p))
         _ok(viz.plot_error_by_horizon(p, metric="rmse"))
         _ok(viz.plot_error_by_regime(p))
@@ -250,18 +246,15 @@ def test_evaluation_plots(data):
 
 def test_plot_argument_errors(data):
     p = data["preds"]
-    with pytest.raises(ValueError, match="pick target_year"):
-        viz.plot_forecast_vs_actual(p, data["clean"])
+    with pytest.raises(ValueError, match="no forecast issued"):
+        viz.plot_forecast_vs_actual(p, data["clean"], issue_date="2025-12-04")
     with pytest.raises(ValueError, match="'mae' or 'rmse'"):
         viz.plot_error_by_horizon(p, metric="mse")
 
 
-def test_forecast_plot_needs_one_issue_date(data):
+def test_forecast_plot_shows_one_issue_date(data):
     p = data["preds"]
-    p = p.drop(columns="horizon_days")
     two = pd.concat([p, p.assign(issue_date=p["issue_date"] - pd.Timedelta(days=14))])
-    with pytest.raises(ValueError, match="one forecast issue date"):
-        viz.plot_forecast_vs_actual(two, data["clean"], target_year=2026)
     issue = data["issues"][2026]
     fig = viz.plot_forecast_vs_actual(two, data["clean"], issue_date=issue, models=["LSTM"])
     assert len(fig.axes[0].lines[-1].get_xdata()) == 31       # the LSTM curve: one forecast, 31 days

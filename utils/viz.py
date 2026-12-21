@@ -199,8 +199,6 @@ def check_predictions(preds: pd.DataFrame) -> pd.DataFrame:
     lead = (out["date"] - out["issue_date"]).dt.days
     if (lead <= 0).any():
         raise ValueError("every forecast date must lie after its issue_date")
-    if "horizon_days" in out and not out["horizon_days"].eq(lead).all():
-        raise ValueError("horizon_days does not match date - issue_date")
     out["horizon_days"] = lead
     if out.duplicated(["model", "issue_date", "date"]).any():
         raise ValueError("duplicate rows for the same model, issue date and date")
@@ -228,15 +226,10 @@ def common_cases(preds: pd.DataFrame) -> pd.DataFrame:
     if "y_true" not in preds:
         raise ValueError("call add_truth(...) first")
     valid = preds[preds["y_true"].notna() & np.isfinite(preds["y_pred"])]
-    models = preds["model"].unique()
-    dead = [m for m in models if m not in set(valid["model"])]
-    if dead:
-        raise ValueError(f"no usable (observed and finite) forecast days for {dead}")
     n_models = valid.groupby(["issue_date", "date"])["model"].transform("nunique")
-    out = valid[n_models == len(models)]
+    out = valid[n_models == preds["model"].nunique()]
     if out.empty:
-        raise ValueError("no case (issue date, day) has an observation and a forecast from "
-                         "every model - did all models use the same issue date?")
+        raise ValueError("no day is observed and forecast by every model (same issue dates?)")
     n_all = len(preds[["issue_date", "date"]].drop_duplicates())
     n_kept = len(out[["issue_date", "date"]].drop_duplicates())
     if n_kept < n_all:
@@ -313,26 +306,24 @@ def plot_climatology(clim: pd.DataFrame, clean: pd.DataFrame | None = None, year
     return fig
 
 
-def january_summary(clean: pd.DataFrame, max_missing: int = 0) -> pd.DataFrame:
+def january_summary(clean: pd.DataFrame) -> pd.DataFrame:
     """One row per year with the mean, min and max of the really observed January level.
-    A January with more than `max_missing` unobserved days (or not over yet) gets NaN."""
+    A January with a missing day (or not over yet) gets NaN."""
     level = observed_level(clean)
     jan = level[level.index.month == 1]
     g = jan.groupby(jan.index.year)
     out = g.agg(["mean", "min", "max"]).add_prefix("jan_")
     out["jan_n_observed"] = g.count()
-    out.loc[31 - out["jan_n_observed"] > max_missing, ["jan_mean", "jan_min", "jan_max"]] = np.nan
+    out.loc[out["jan_n_observed"] < 31, ["jan_mean", "jan_min", "jan_max"]] = np.nan
     out.index.name = "year"
     return out
 
 
 def plot_january_history(clean: pd.DataFrame, ax=None,
                          title: str = "January water level, year by year") -> plt.Figure:
-    """Mean January level per year with its min-max range (the thing we forecast).
-    `clean` is the cleaned daily data; a table from ``january_summary`` works too."""
+    """Mean January level per year with its min-max range (the thing we forecast)."""
     fig, ax = _fig_ax(ax)
-    j = clean if "jan_mean" in clean else january_summary(clean)
-    j = j.dropna(subset=["jan_mean"])
+    j = january_summary(clean).dropna(subset=["jan_mean"])
     ax.vlines(j.index, j["jan_min"], j["jan_max"], linewidth=6, alpha=0.3, label="January min to max")
     ax.plot(j.index, j["jan_mean"], "o-", markersize=4, label="January mean")
     ax.axhline(j["jan_mean"].mean(), color="grey", linestyle="--", linewidth=1,
@@ -393,23 +384,16 @@ def plot_class_improvement(scores: pd.DataFrame, metric: str = "mae_cm",
     return fig
 
 
-def plot_forecast_vs_actual(preds: pd.DataFrame, clean: pd.DataFrame, target_year: int | None = None,
-                            models=None, history_days: int = 45, ax=None,
-                            title: str = "Forecast vs actual", issue_date=None) -> plt.Figure:
-    """Each model's forecast curve over the observed level (and the weeks before), for ONE
-    forecast: pass `issue_date` when a year has several (e.g. the winter backtest)."""
+def plot_forecast_vs_actual(preds: pd.DataFrame, clean: pd.DataFrame, issue_date, models=None,
+                            history_days: int = 45, ax=None, title: str = "Forecast vs actual") -> plt.Figure:
+    """Each model's forecast from one issue date, over the observed level (and the weeks before)."""
     p = check_predictions(preds)
-    if issue_date is not None:
-        p = p[p["issue_date"] == pd.Timestamp(issue_date).normalize()]
-    elif target_year is None and p["target_year"].nunique() > 1:
-        raise ValueError(f"predictions cover several years {sorted(p['target_year'].unique())}; pick target_year")
-    if target_year is not None:
-        p = p[p["target_year"] == target_year]
+    issue = pd.Timestamp(issue_date).normalize()
+    p = p[p["issue_date"] == issue]
     if models is not None:
         p = p[p["model"].isin(list(models))]
-    if p.empty or p["issue_date"].nunique() != 1:
-        raise ValueError("choose one forecast issue date (issue_date=...)")
-    issue = p["issue_date"].iloc[0]
+    if p.empty:
+        raise ValueError(f"no forecast issued on {issue.date()}")
     fig, ax = _fig_ax(ax)
     start, end = p["date"].min(), p["date"].max()
     obs = observed_level(clean).loc[start - pd.Timedelta(days=history_days):end]
@@ -477,26 +461,18 @@ def plot_error_by_regime(preds: pd.DataFrame, metric: str = "mae_cm", models=Non
 
 def plot_backtest_heatmap(preds: pd.DataFrame, metric: str = "mae_cm", ax=None,
                           title: str = "Backtest: error per model and January") -> plt.Figure:
-    """Model x target-year grid of one metric (darker = worse), all models on the same days."""
-    best_first(pd.DataFrame({metric: []}), metric)          # unknown metric -> error
+    """Model x target-year grid of one metric in cm (e.g. MAE), all models on the same days."""
     s = score_models(preds, by="target_year")
     grid = s.pivot_table(index="model", columns="target_year", values=metric)
     grid = grid.loc[[m for m, _, _ in _model_styles(s) if m in grid.index]]
     fig, ax = _fig_ax(ax, (max(6, 0.7 * grid.shape[1] + 3), 0.5 * len(grid) + 1.8))
-    if metric == "bias_cm":      # colour by the size of the bias, keep the sign in the text
-        im = ax.imshow(grid.abs().to_numpy(), aspect="auto", cmap="Blues")
-    else:
-        im = ax.imshow(grid.to_numpy(), aspect="auto", cmap="Blues" if metric in LOWER_IS_BETTER else "Blues_r")
+    im = ax.imshow(grid.to_numpy(), aspect="auto", cmap="Blues")
     ax.grid(False)
     ax.set_xticks(range(grid.shape[1]), grid.columns)
     ax.set_yticks(range(len(grid)), grid.index)
-    fmt = ".0f" if metric.endswith("_cm") else ".2f"
     for i in range(grid.shape[0]):
         for j in range(grid.shape[1]):
-            v = abs(grid.iat[i, j]) if metric == "bias_cm" else grid.iat[i, j]
-            dark = im.norm(v) > 0.6 if metric in LOWER_IS_BETTER | {"bias_cm"} else im.norm(v) < 0.4
-            ax.text(j, i, format(grid.iat[i, j], fmt), ha="center", va="center", fontsize=8,
-                    color="white" if dark else "black")
+            ax.text(j, i, f"{grid.iat[i, j]:.0f}", ha="center", va="center", fontsize=8)
     fig.colorbar(im, ax=ax, label=METRIC_LABELS.get(metric, metric))
     ax.set_title(title)
     return fig
