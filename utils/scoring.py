@@ -233,8 +233,18 @@ def evaluate_forecast(
     y_pred: pd.Series,
     y_clim: pd.Series | None = None,
     y_pers: pd.Series | None = None,
+    exclude_dates: pd.DatetimeIndex | None = None,
 ) -> pd.Series:
-    """Compute a complete hydrology evaluation summary for one forecast series."""
+    """Compute a complete hydrology evaluation summary for one forecast series.
+
+    Target days listed in `exclude_dates` are left out of every metric, including the
+    skill scores. For a MultiIndex, the dates are taken from the "ds" level.
+    """
+    if exclude_dates is not None:
+        idx = y_true.index
+        dates = idx.get_level_values("ds") if isinstance(idx, pd.MultiIndex) else idx
+        y_true = y_true[~dates.isin(exclude_dates)]
+
     yt, yp = _valid_pair(y_true, y_pred)
     kge_parts = kge_components(yt, yp)
 
@@ -260,6 +270,31 @@ def evaluate_forecast(
         out["ss_pers_rmse"] = skill_score(yt, yp, y_pers, metric_fn=rmse)
         out["ss_pers_mae"] = skill_score(yt, yp, y_pers, metric_fn=mae)
     return pd.Series(out)
+
+
+def load_anomaly_dates(path) -> pd.DatetimeIndex:
+    """Dates flagged by anomaly_autoencoder.py (column `is_anomaly`)."""
+    flags = pd.read_parquet(path, columns=["is_anomaly"])
+    return pd.DatetimeIndex(flags.index[flags["is_anomaly"]])
+
+
+def evaluate_with_and_without_anomalies(
+    y_true: pd.Series,
+    predictions: dict[str, pd.Series],
+    anomaly_dates: pd.DatetimeIndex,
+    y_clim: pd.Series | None = None,
+    y_pers: pd.Series | None = None,
+) -> pd.DataFrame:
+    """Score every model twice: on all days, and on all days except the anomalies."""
+    rows = {}
+    for name, y_pred in predictions.items():
+        for subset, excluded in (("all", None), ("no_anomalies", anomaly_dates)):
+            rows[(name, subset)] = evaluate_forecast(
+                y_true, y_pred, y_clim=y_clim, y_pers=y_pers, exclude_dates=excluded
+            )
+    out = pd.DataFrame(rows).T
+    out.index.names = ["model", "subset"]
+    return out
 
 
 def evaluate_by_regime(

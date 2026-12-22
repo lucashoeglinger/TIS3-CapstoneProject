@@ -6,16 +6,16 @@ import os
 from pathlib import Path
 import time
 
+import torch
 from chronos import Chronos3Pipeline
 from neuralforecast import NeuralForecast
 from neuralforecast.losses.pytorch import MSE
 from neuralforecast.models import NHITS, PatchTST, TFT
 import numpy as np
 import pandas as pd
-import torch
 from tqdm.auto import tqdm
 
-from utils.scoring import evaluate_forecast
+from utils.scoring import evaluate_with_and_without_anomalies, load_anomaly_dates
 
 logging.basicConfig(
     level=logging.INFO,
@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 class Config:
     data_path: Path = Path("../data/clean/kienstock_climatology.parquet")
     out_path: Path = Path("../data/clean/kienstock_eval_summary.csv")
+    anomaly_path: Path = Path("../data/processed/kienstock_anomalies.parquet")
     target_col: str = "level_cm"
     clim_col: str | None = "clim_mean"  # Used for baseline comparison if present
     train_ratio: float = 0.70
@@ -413,6 +414,7 @@ def evaluate_all_models(
     nf_model_names: list[str],
     cfg: Config,
     meta: DatasetMetadata,
+    anomaly_dates: pd.DatetimeIndex,
 ) -> pd.DataFrame:
     """Aligns predictions against ground truth, persistence, and optional climatology."""
     use_clim = bool(meta.has_climatology and cfg.clim_col)
@@ -455,22 +457,21 @@ def evaluate_all_models(
     y_pers = nf_indexed["y_pers"]
     y_clim = nf_indexed["y_clim"] if use_clim else None
 
-    scores = {
-        cfg.chronos_id: evaluate_forecast(
-            y_true, c3_indexed["0.5"], y_clim=y_clim, y_pers=y_pers
-        )
-    }
+    predictions = {cfg.chronos_id: c3_indexed["0.5"]}
     for name in nf_model_names:
-        scores[name] = evaluate_forecast(
-            y_true, nf_indexed[name], y_clim=y_clim, y_pers=y_pers
-        )
+        predictions[name] = nf_indexed[name]
 
-    return pd.DataFrame(scores).T
+    return evaluate_with_and_without_anomalies(
+        y_true, predictions, anomaly_dates, y_clim=y_clim, y_pers=y_pers
+    )
 
 
 def main(cfg: Config = Config()) -> pd.DataFrame:
     t_start = time.perf_counter()
     logger.info("Starting evaluation pipeline for '%s'", cfg.data_path.stem)
+
+    # Loaded before training, so a missing file fails right away.
+    anomaly_dates = load_anomaly_dates(cfg.anomaly_path)
 
     train_df, val_df, test_df, meta = load_and_split_data(cfg)
     full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
@@ -481,7 +482,7 @@ def main(cfg: Config = Config()) -> pd.DataFrame:
     )
 
     summary = evaluate_all_models(
-        full_df, pred_c3, pred_nf, nf_model_names, cfg, meta
+        full_df, pred_c3, pred_nf, nf_model_names, cfg, meta, anomaly_dates
     )
 
     cfg.out_path.parent.mkdir(parents=True, exist_ok=True)
