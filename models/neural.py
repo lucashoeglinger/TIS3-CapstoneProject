@@ -1,5 +1,8 @@
-from collections.abc import Iterator
-from dataclasses import dataclass
+"""Rolling-window river level forecasting: Chronos-3 vs. NeuralForecast models.
+
+Every prediction returned by this module is a water level in cm, indexed by forecast date.
+"""
+from dataclasses import dataclass, replace
 import gc
 import logging
 import os
@@ -8,66 +11,56 @@ import time
 
 from chronos import Chronos3Pipeline
 from neuralforecast import NeuralForecast
+from neuralforecast.common._scalers import TemporalNorm
 from neuralforecast.losses.pytorch import MSE
-from neuralforecast.models import (
-    DLinear,
-    NBEATS,
-    NHITS,
-    PatchTST,
-    TFT,
-    TiDE,
-    TimesNet,
-)
+from neuralforecast.models import DLinear, NBEATS, NHITS, PatchTST, TFT, TiDE, TimesNet
 import numpy as np
 import pandas as pd
 import torch
-from tqdm.auto import tqdm
 
 from utils.scoring import evaluate_with_and_without_anomalies, load_anomaly_dates
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(message)s",
-    datefmt="%H:%M:%S",
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
+
+CALENDAR = ["doy_sin", "doy_cos"]
+FUTR_MODELS = {"NHITS", "TFT", "TiDE"}
+MODELS = {"DLinear": DLinear, "NBEATS": NBEATS, "NHITS": NHITS, "PatchTST": PatchTST,
+          "TFT": TFT, "TiDE": TiDE, "TimesNet": TimesNet}
 
 
 @dataclass(frozen=True)
 class Config:
-    data_path: Path = Path("../data/clean/kienstock_climatology.parquet")
-    out_path: Path = Path("../data/clean/kienstock_eval_summary.csv")
-    horizon_out_path: Path = Path("../data/clean/kienstock_horizon_summary.csv")
+    data_path: Path = Path("../data/processed/kienstock_clean.parquet")
+    out_path: Path = Path("../data/outputs/kienstock_eval_summary.csv")
+    horizon_out_path: Path = Path("../data/outputs/kienstock_horizon_summary.csv")
     anomaly_path: Path = Path("../data/processed/kienstock_anomalies.parquet")
     target_col: str = "level_cm"
-    clim_col: str | None = "clim_mean"  # Used for baseline comparison & anomaly target
-    use_anomaly_target: bool = True  # Predict (y - clim_mean), then add clim_mean back
-    eval_horizons: tuple[int, ...] = (1, 7, 14, 30)
+    eval_horizons: tuple[int, ...] = (1, 3, 7, 14, 30)
     train_ratio: float = 0.70
     val_ratio: float = 0.10
     horizon: int = 30
     step_size: int = 30
-    input_size: int = 180
-    max_steps: int = 1500
-    val_check_steps: int = 50
-    early_stop_patience_steps: int = 15
-    windows_batch_size: int = 128
+    input_size: int = 90
+    max_steps: int = 5000
+    val_check_steps: int = 100
+    early_stop_patience_steps: int = 5
+    batch_size: int = 32
+    windows_batch_size: int = 256
+    learning_rate: float = 1e-3
     precision: str = "32-true"
     chronos_id: str = "amazon/chronos-3-large"
-    chronos_batch_size: int = 32  # Lower to 8 or 16 if GPU OOMs
+    chronos_batch_size: int = 32
     device: str = "cuda"
     quantiles: tuple[float, ...] = (0.1, 0.5, 0.9)
-    nf_models: tuple[str, ...] = (
-        "DLinear",
-        "NBEATS",
-        "NHITS",
-        "PatchTST",
-        "TFT",
-        "TiDE",
-        "TimesNet",
-    )
+    nf_models: tuple[str, ...] = tuple(MODELS)
+    # "damped": neural models learn a correction to damped persistence
+    # "change": neural models predict the change from the latest measurement
+    # "normal": neural models predict the deviation from the seasonal normal
+    target_mode: str = "damped"
+    # Optional scenario adjustments of the Chronos forecast. Keep them off when benchmarking.
     nudge_note: str = ""
-    nudge_amp: float = 0.0
+    nudge_amp: float = 0.0  # cm, added to the level
     nudge_peak: int = 15
     nudge_sigma: float = 5.0
     bedrock_id: str = "us.anthropic.claude-opus-5-5"
@@ -77,535 +70,296 @@ class Config:
 @dataclass(frozen=True)
 class DatasetMetadata:
     series_id: str
-    exog_cols: tuple[str, ...]
-    freq: int | str
-    has_climatology: bool
-    using_anomaly_target: bool
+    scale: float  # std of the training anomaly in cm
+    phi: float    # lag-1 autocorrelation of the training anomaly
+    level_mean: float  # mean training level in cm
 
 
-def load_and_split_data(
-    cfg: Config,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, DatasetMetadata]:
-    """Loads the parquet file, reindexes to a continuous grid, and splits into train/val/test."""
-    logger.info("Loading dataset from %s", cfg.data_path)
-    raw_df = pd.read_parquet(cfg.data_path)
+def _use_cuda(cfg: Config) -> bool:
+    return cfg.device.startswith("cuda") and torch.cuda.is_available()
 
-    if "unique_id" in raw_df.columns:
-        series_id = str(raw_df["unique_id"].iloc[0])
-    else:
-        series_id = cfg.data_path.stem.split("_")[0]
 
-    if isinstance(raw_df.index, pd.DatetimeIndex):
-        ds_series = raw_df.index.to_series().reset_index(drop=True)
-        freq: int | str = pd.infer_freq(raw_df.index) or "D"
-        df = raw_df.reset_index(drop=True)
-    elif "ds" in raw_df.columns:
-        df = raw_df.reset_index(drop=True)
-        ds_series = pd.to_datetime(df["ds"])
-        freq = (
-            pd.infer_freq(pd.DatetimeIndex(ds_series)) or "D"
-            if pd.api.types.is_datetime64_any_dtype(ds_series)
-            else 1
-        )
-    else:
-        df = raw_df.reset_index(drop=True)
-        ds_series = pd.Series(np.arange(len(df)))
-        freq = 1
+def load_and_split_data(cfg: Config):
+    """Daily grid, climatology from the TRAINING years only, scaled anomaly as target `y`."""
+    raw = pd.read_parquet(cfg.data_path)
+    if isinstance(raw.index, pd.DatetimeIndex):
+        raw = raw.rename_axis("ds").reset_index()
+    level = raw.set_index(pd.to_datetime(raw["ds"]))[cfg.target_col].astype(float).sort_index()
+    level = level.asfreq("D").ffill().dropna()
+    series_id = str(raw["unique_id"].iloc[0]) if "unique_id" in raw else Path(cfg.data_path).stem.split("_")[0]
 
-    if cfg.target_col not in df.columns:
-        raise ValueError(
-            f"Target column '{cfg.target_col}' not found in {list(df.columns)}"
-        )
-
-    exog_cols: tuple[str, ...] = ()
-    has_clim = bool(cfg.clim_col and cfg.clim_col in df.columns)
-
-    df = df.assign(
-        unique_id=series_id,
-        ds=ds_series,
-        y_raw=df[cfg.target_col],
-    )
-
-    if isinstance(freq, str):
-        df = (
-            df.set_index("ds")
-            .reindex(pd.date_range(df["ds"].min(), df["ds"].max(), freq=freq))
-            .ffill()
-            .reset_index()
-            .rename(columns={"index": "ds"})
-        )
-        df["ds"] = pd.to_datetime(df["ds"]).dt.as_unit("ns")
-        df["unique_id"] = series_id
-
-    use_anom = bool(cfg.use_anomaly_target and has_clim and cfg.clim_col)
-    if use_anom:
-        df["y"] = df["y_raw"] - df[cfg.clim_col]
-        logger.info(
-            "Using ANOMALY target: y = %s - %s (will add %s back at evaluation)",
-            cfg.target_col,
-            cfg.clim_col,
-            cfg.clim_col,
-        )
-    else:
-        df["y"] = df["y_raw"]
-        logger.info("Using RAW target: y = %s", cfg.target_col)
-
-    meta = DatasetMetadata(
-        series_id=series_id,
-        exog_cols=exog_cols,
-        freq=freq,
-        has_climatology=has_clim,
-        using_anomaly_target=use_anom,
-    )
-
+    df = pd.DataFrame({"unique_id": series_id, "ds": level.index.as_unit("ns"), "level": level.to_numpy()})
     n = len(df)
-    train_end = int(n * cfg.train_ratio)
-    val_end = int(n * (cfg.train_ratio + cfg.val_ratio))
+    train_end, val_end = int(n * cfg.train_ratio), int(n * (cfg.train_ratio + cfg.val_ratio))
 
-    train_df = df.iloc[:train_end].copy()
-    val_df = df.iloc[train_end:val_end].copy()
-    test_df = df.iloc[val_end:].copy()
+    # Day-of-year climatology, smoothed circularly over 31 days
+    doy = df["ds"].dt.dayofyear
+    by_day = df.iloc[:train_end].groupby(doy.iloc[:train_end])["level"].mean().reindex(range(1, 367)).interpolate()
+    wrapped = pd.concat([by_day.iloc[-15:], by_day, by_day.iloc[:15]])
+    smooth = wrapped.rolling(31, center=True, min_periods=1).mean().iloc[15:-15]
+    df["clim"] = doy.map(smooth)
 
-    logger.info(
-        "Split %d rows -> train=%d, val=%d, test=%d | target='%s', freq=%s, exog=%s",
-        n,
-        len(train_df),
-        len(val_df),
-        len(test_df),
-        cfg.target_col,
-        meta.freq,
-        meta.exog_cols,
-    )
+    anomaly = df["level"] - df["clim"]
+    scale = float(anomaly.iloc[:train_end].std())
+    phi = float(anomaly.iloc[:train_end].autocorr(1))
+    df["y"] = anomaly / scale
+    df["doy_sin"] = np.sin(2 * np.pi * doy / 365.25)
+    df["doy_cos"] = np.cos(2 * np.pi * doy / 365.25)
 
-    return train_df, val_df, test_df, meta
+    meta = DatasetMetadata(series_id, scale, phi, float(df["level"].iloc[:train_end].mean()))
+    logger.info("%d days: train=%d val=%d test=%d | anomaly std=%.1f cm, lag-1 ACF=%.3f",
+                n, train_end, val_end - train_end, n - val_end, scale, phi)
+    return df.iloc[:train_end].copy(), df.iloc[train_end:val_end].copy(), df.iloc[val_end:].copy(), meta
 
 
-def iter_rolling_windows(
-    history_df: pd.DataFrame, test_df: pd.DataFrame, cfg: Config
-) -> Iterator[tuple[pd.DataFrame, pd.DataFrame]]:
-    """Yields rolling windows anchored backward from the end to match NeuralForecast CV."""
-    full_df = pd.concat([history_df, test_df], ignore_index=True)
+def _cutoff_positions(full_df: pd.DataFrame, test_df: pd.DataFrame, cfg: Config) -> list[int]:
+    """Row index of the first forecast day of each window (same anchoring as cross_validation)."""
     n_windows = (len(test_df) - cfg.horizon) // cfg.step_size + 1
-
-    last_cutoff = len(full_df) - cfg.horizon
-    cutoffs = [last_cutoff - i * cfg.step_size for i in reversed(range(n_windows))]
-
-    for cutoff in cutoffs:
-        context = full_df.iloc[:cutoff].copy()
-        target = full_df.iloc[cutoff : cutoff + cfg.horizon].copy()
-        yield context, target
+    last = len(full_df) - cfg.horizon
+    return [last - i * cfg.step_size for i in reversed(range(n_windows))]
 
 
-def _apply_gaussian_nudge(pred_df: pd.DataFrame, cfg: Config) -> pd.DataFrame:
-    """Applies a Gaussian perturbation to quantile predictions if configured."""
-    if cfg.nudge_amp == 0.0:
-        return pred_df
-
-    steps = np.arange(cfg.horizon)
-    nudge = cfg.nudge_amp * np.exp(
-        -0.5 * ((steps - cfg.nudge_peak) / cfg.nudge_sigma) ** 2
-    )
-
-    for q in cfg.quantiles:
-        col = str(q)
-        if col in pred_df.columns:
-            pred_df[col] += nudge
-    return pred_df
-
-
-def run_chronos(
-    train_df: pd.DataFrame,
-    val_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    cfg: Config,
-    meta: DatasetMetadata,
-) -> pd.DataFrame:
-    """Runs batched rolling-window inference using Chronos-3 with safe cutoff mapping."""
+def run_chronos(train_df, val_df, test_df, cfg: Config, meta: DatasetMetadata) -> pd.DataFrame:
+    """Zero-shot forecasts of the level in cm. Each window only ever sees its own past."""
     t0 = time.perf_counter()
-    use_cuda = cfg.device.startswith("cuda") and torch.cuda.is_available()
-    device = cfg.device if use_cuda else "cpu"
-    dtype = torch.bfloat16 if use_cuda else torch.float32
-
-    logger.info(
-        "Loading Chronos model '%s' on %s (%s)...",
-        cfg.chronos_id,
-        device,
-        dtype,
-    )
     pipeline = Chronos3Pipeline.from_pretrained(
-        cfg.chronos_id, device_map=device, torch_dtype=dtype
+        cfg.chronos_id,
+        device_map=cfg.device if _use_cuda(cfg) else "cpu",
+        dtype=torch.bfloat16 if _use_cuda(cfg) else torch.float32,
     )
+    full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
 
-    translator = None
-    if os.getenv("AWS_ACCESS_KEY_ID") and cfg.nudge_note:
+    contexts, cutoffs = [], {}
+    for i, pos in enumerate(_cutoff_positions(full_df, test_df, cfg)):
+        ctx = full_df.iloc[:pos][["ds", "level"]].copy()
+        ctx["unique_id"] = f"w{i:04d}"
+        contexts.append(ctx)
+        cutoffs[f"w{i:04d}"] = ctx["ds"].iloc[-1]
+
+    kwargs = dict(
+        prediction_length=cfg.horizon, quantile_levels=list(cfg.quantiles),
+        id_column="unique_id", timestamp_column="ds", target="level", batch_size=cfg.chronos_batch_size,
+        # The default is True: series in a batch then share information. These windows overlap,
+        # so an earlier window could read its own future from the context of a later one.
+        cross_learning=False,
+    )
+    text = None
+    if cfg.nudge_note and os.getenv("AWS_ACCESS_KEY_ID"):
         from chronos.chronos3.text import BedrockTranslator
 
-        logger.info("Initializing BedrockTranslator (%s)...", cfg.bedrock_id)
-        translator = BedrockTranslator(
-            cfg.bedrock_id,
-            region_name=cfg.aws_region,
-            context_length=getattr(pipeline, "model_context_length", 2048),
-        )
-    elif cfg.nudge_amp != 0.0:
-        logger.info(
-            "Applying Gaussian nudge (amp=%.2f, peak=%d)",
-            cfg.nudge_amp,
-            cfg.nudge_peak,
-        )
+        translator = BedrockTranslator(cfg.bedrock_id, region_name=cfg.aws_region,
+                                       context_length=getattr(pipeline, "model_context_length", 2048))
+        text = cfg.nudge_note
+        parts = []
+        for ctx in contexts:  # one series per call, so each text belongs to its own window
+            t = translator.translate_df(ctx, cfg.nudge_note, prediction_length=cfg.horizon,
+                                        id_column="unique_id", timestamp_column="ds", target="level")
+            parts.append(pipeline.predict_df(ctx, text=t, **kwargs))
+        pred = pd.concat(parts, ignore_index=True)
+    else:
+        pred = pipeline.predict_df(pd.concat(contexts, ignore_index=True), **kwargs)
 
-    max_ctx = getattr(pipeline, "model_context_length", 2048)
-    history_df = pd.concat([train_df, val_df], ignore_index=True)
+        # Leakage guard: a window forecast alone must match the same window forecast in the batch
+        alone = pipeline.predict_df(contexts[0], **kwargs)["0.5"].to_numpy()
+        batched = pred.loc[pred["unique_id"] == "w0000", "0.5"].to_numpy()
+        gap = float(np.max(np.abs(alone - batched)))
+        if gap > 0.05 * meta.scale:
+            raise RuntimeError(f"Chronos forecast depends on the other windows in the batch (gap {gap:.1f} cm).")
 
-    ctx_list, futr_list = [], []
-    for i, (ctx, tgt) in enumerate(iter_rolling_windows(history_df, test_df, cfg)):
-        win_id = f"{meta.series_id}__w{i:04d}"
+    pred["cutoff"] = pred["unique_id"].map(cutoffs)
+    pred["unique_id"] = meta.series_id
+    pred["ds"] = pd.to_datetime(pred["ds"]).dt.as_unit("ns")
+    if not (pred["ds"] > pred["cutoff"]).all():
+        raise ValueError("Forecast date is not after its cutoff.")
 
-        ctx_slice = ctx.tail(max_ctx).copy()
-        ctx_slice["unique_id"] = win_id
-        ctx_list.append(ctx_slice)
-
-        if meta.exog_cols:
-            futr_slice = tgt[["ds", *meta.exog_cols]].copy()
-            futr_slice["unique_id"] = win_id
-            futr_list.append(futr_slice)
-
-    n_windows = len(ctx_list)
-    n_batches = (n_windows + cfg.chronos_batch_size - 1) // cfg.chronos_batch_size
-    logger.info(
-        "Running batched Chronos inference across %d windows in %d batches (batch_size=%d, ctx_len=%d)...",
-        n_windows,
-        n_batches,
-        cfg.chronos_batch_size,
-        max_ctx,
-    )
-
-    predictions = []
-    batch_indices = range(0, n_windows, cfg.chronos_batch_size)
-
-    for start in tqdm(
-        batch_indices, total=n_batches, desc="Chronos batches", unit="batch"
-    ):
-        end = start + cfg.chronos_batch_size
-        batch_slices = ctx_list[start:end]
-
-        batch_ctx = pd.concat(batch_slices, ignore_index=True)
-        batch_futr = (
-            pd.concat(futr_list[start:end], ignore_index=True)
-            if futr_list
-            else None
-        )
-
-        predict_kwargs = {
-            "future_df": batch_futr,
-            "prediction_length": cfg.horizon,
-            "quantile_levels": list(cfg.quantiles),
-            "id_column": "unique_id",
-            "timestamp_column": "ds",
-            "target": "y",
-            "batch_size": cfg.chronos_batch_size,
-        }
-
-        if translator is not None:
-            text_ctx = [
-                translator.translate_df(
-                    c, cfg.nudge_note, prediction_length=cfg.horizon
-                )
-                for c in batch_slices
-            ]
-            batch_pred = pipeline.predict_df(
-                batch_ctx, text=text_ctx, **predict_kwargs
-            )
-        else:
-            batch_pred = pipeline.predict_df(batch_ctx, **predict_kwargs)
-
-        expected_rows = len(batch_slices) * cfg.horizon
-        if len(batch_pred) != expected_rows:
-            raise ValueError(
-                f"Unexpected row count: got {len(batch_pred)}, "
-                f"expected {expected_rows} ({len(batch_slices)} windows × {cfg.horizon} horizon)."
-            )
-
-        # Map cutoff by win_id instead of relying on output row ordering
-        cutoff_map = {
-            c["unique_id"].iloc[0]: c["ds"].iloc[-1] for c in batch_slices
-        }
-        batch_pred = batch_pred.reset_index(drop=True).copy()
-        batch_pred["cutoff"] = batch_pred["unique_id"].map(cutoff_map)
-        batch_pred["unique_id"] = meta.series_id
-
-        if batch_pred["cutoff"].isna().any():
-            raise ValueError("Failed to map one or more Chronos window IDs to cutoffs.")
-        if (pd.to_datetime(batch_pred["ds"]) <= pd.to_datetime(batch_pred["cutoff"])).any():
-            raise ValueError("Detected data leakage: forecast timestamp ds <= cutoff!")
-
-        if translator is None and cfg.nudge_amp != 0.0:
-            batch_pred = batch_pred.groupby(
-                "cutoff", group_keys=False
-            ).apply(lambda g: _apply_gaussian_nudge(g.copy(), cfg))
-
-        predictions.append(batch_pred)
-
-    pred_df = pd.concat(predictions, ignore_index=True)
-
-    elapsed = time.perf_counter() - t0
-    logger.info("Chronos batched inference completed in %.1fs", elapsed)
+    if text is None and cfg.nudge_amp != 0.0:
+        lead = (pred["ds"] - pred["cutoff"]).dt.days.to_numpy() - 1
+        nudge = cfg.nudge_amp * np.exp(-0.5 * ((lead - cfg.nudge_peak) / cfg.nudge_sigma) ** 2)
+        for q in cfg.quantiles:
+            pred[str(q)] += nudge
+        logger.warning("Chronos forecast was nudged by up to %.0f cm: not a fair benchmark.", cfg.nudge_amp)
 
     del pipeline
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    logger.info("Chronos finished in %.1fs", time.perf_counter() - t0)
+    return pred.sort_values("ds").reset_index(drop=True)
 
-    return pred_df
+
+class LastValueNorm(TemporalNorm):
+    """Shifts the target of each input window by its latest observed value.
+
+    A network output of 0 then means "the level stays as it is". Calendar features are left unchanged.
+    """
+
+    def __init__(self):
+        super().__init__(scaler_type="identity", dim=1)
+
+    def transform(self, x, mask):
+        # x is [windows, time, channels, series]; channel 0 is the target
+        target, observed = x[:, :, 0], mask[:, :, 0] > 0
+        steps = torch.arange(x.shape[1], device=x.device).view(1, -1, *[1] * (target.ndim - 2))
+        last = (observed * steps).argmax(dim=1, keepdim=True)
+        shift = torch.zeros_like(x[:, :1])
+        shift[:, :, 0] = target.gather(1, last)
+        self.x_shift, self.x_scale = shift, torch.ones_like(shift)
+        return x - shift
+
+    def inverse_transform(self, z, x_shift=None, x_scale=None):
+        x_shift = self.x_shift if x_shift is None else x_shift
+        x_scale = self.x_scale if x_scale is None else x_scale
+        return z * x_scale + x_shift
 
 
-def _build_model(name: str, cfg: Config, exog: list[str]):
-    """Constructs a single NeuralForecast model with memory-friendly settings."""
-    common = {
-        "input_size": cfg.input_size,
-        "h": cfg.horizon,
-        "max_steps": cfg.max_steps,
-        "val_check_steps": cfg.val_check_steps,
-        "early_stop_patience_steps": cfg.early_stop_patience_steps,
-        "scaler_type": "robust",
-        "loss": MSE(),
-        "windows_batch_size": cfg.windows_batch_size,
-        "accelerator": (
-            "gpu"
-            if (cfg.device.startswith("cuda") and torch.cuda.is_available())
-            else "cpu"
-        ),
-        "devices": 1,
-        "precision": cfg.precision,
-        "enable_progress_bar": False,
-        "enable_checkpointing": False,
-        "logger": False,
-    }
-    if name == "DLinear":
-        return DLinear(**common)
-    if name == "NBEATS":
-        return NBEATS(**common)
-    if name == "NHITS":
-        return NHITS(futr_exog_list=exog or None, **common)
+def _add_damped_persistence(model, phi: float) -> None:
+    """Makes the model output a correction on top of damped persistence of the anomaly."""
+    decay = phi ** torch.arange(1, model.h + 1, dtype=torch.float32)
+    # NBEATS and NHITS already add the latest value to their own output
+    own_offset = 1.0 if isinstance(model, (NBEATS, NHITS)) else 0.0
+
+    def hook(module, args, output):
+        last = args[0]["insample_y"][:, -1]                    # [windows, 1]
+        factor = decay.to(output.device, output.dtype) - own_offset
+        return output + (last * factor).reshape(output.shape)
+
+    model.register_forward_hook(hook)
+
+
+def _build_model(name: str, cfg: Config, meta: DatasetMetadata):
+    kwargs = dict(
+        h=cfg.horizon, input_size=cfg.input_size, max_steps=cfg.max_steps,
+        val_check_steps=cfg.val_check_steps, early_stop_patience_steps=cfg.early_stop_patience_steps,
+        learning_rate=cfg.learning_rate, num_lr_decays=3,
+        batch_size=cfg.batch_size, windows_batch_size=cfg.windows_batch_size,
+        # `y` is already scaled globally; "change" mode swaps in LastValueNorm below.
+        scaler_type="identity",
+        loss=MSE(), accelerator="gpu" if _use_cuda(cfg) else "cpu", devices=1, precision=cfg.precision,
+        enable_progress_bar=False, enable_model_summary=False, enable_checkpointing=False, logger=False,
+    )
+    if name in FUTR_MODELS:
+        kwargs["futr_exog_list"] = CALENDAR
     if name == "PatchTST":
-        return PatchTST(**common)
-    if name == "TFT":
-        return TFT(futr_exog_list=exog or None, **common)
-    if name == "TiDE":
-        return TiDE(futr_exog_list=exog or None, **common)
-    if name == "TimesNet":
-        return TimesNet(**common)
-    raise ValueError(f"Unknown model: {name}")
+        kwargs["revin"] = False  # same reason as scaler_type
+    model = MODELS[name](**kwargs)
+    if cfg.target_mode == "change":
+        model.scaler = LastValueNorm()
+    elif cfg.target_mode == "damped":
+        _add_damped_persistence(model, meta.phi)
+    elif cfg.target_mode != "normal":
+        raise ValueError(f"Unknown target_mode: {cfg.target_mode}")
+    return model
 
 
-def run_neuralforecast(
-    train_df: pd.DataFrame,
-    val_df: pd.DataFrame,
-    test_df: pd.DataFrame,
-    cfg: Config,
-    meta: DatasetMetadata,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Trains and cross-validates NeuralForecast baseline models sequentially."""
+def run_neuralforecast(train_df, val_df, test_df, cfg: Config, meta: DatasetMetadata):
+    """Trains each model once (validation block for early stopping), then forecasts rolling windows."""
     t0 = time.perf_counter()
-    exog = list(meta.exog_cols)
-    req_cols = ["unique_id", "ds", "y", *exog]
-    full_df = pd.concat(
-        [train_df[req_cols], val_df[req_cols], test_df[req_cols]],
-        ignore_index=True,
-    )
-    n_windows = (len(test_df) - cfg.horizon) // cfg.step_size + 1
-    model_keys = list(cfg.nf_models)
-
-    logger.info(
-        "Training & cross-validating %s sequentially (%d windows, input_size=%d, max_steps=%d, precision=%s)...",
-        model_keys,
-        n_windows,
-        cfg.input_size,
-        cfg.max_steps,
-        cfg.precision,
-    )
-
+    full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
+    n_windows = len(_cutoff_positions(full_df, test_df, cfg))
+    clim = full_df.set_index("ds")["clim"]
+    if cfg.target_mode == "change":
+        full_df = full_df.assign(y=(full_df["level"] - meta.level_mean) / meta.scale)
     torch.set_float32_matmul_precision("high")
-    results: dict[str, pd.DataFrame] = {}
 
-    for key in model_keys:
-        model = _build_model(key, cfg, exog)
-        model_name = str(model)
-        nf = NeuralForecast(models=[model], freq=meta.freq)
-        cv_df = nf.cross_validation(
-            df=full_df,
-            n_windows=n_windows,
-            step_size=cfg.step_size,
-            val_size=len(val_df),
-            refit=False,
-        )
-        results[model_name] = cv_df.reset_index()
-        logger.info("Finished %s", model_name)
-
-        del model, nf
+    merged = None
+    for name in cfg.nf_models:
+        nf = NeuralForecast(models=[_build_model(name, cfg, meta)], freq="D")
+        cols = ["unique_id", "ds", "y", *(CALENDAR if name in FUTR_MODELS else [])]
+        cv = nf.cross_validation(df=full_df[cols], n_windows=n_windows, step_size=cfg.step_size,
+                                 val_size=len(val_df), refit=False).reset_index()
+        cv["ds"] = pd.to_datetime(cv["ds"]).dt.as_unit("ns")
+        cv["cutoff"] = pd.to_datetime(cv["cutoff"]).dt.as_unit("ns")
+        offset = meta.level_mean if cfg.target_mode == "change" else cv["ds"].map(clim)
+        cv[name] = cv[name] * meta.scale + offset  # back to cm
+        part = cv[["unique_id", "ds", "cutoff", name]]
+        merged = part if merged is None else merged.merge(part, on=["unique_id", "ds", "cutoff"], validate="1:1")
+        logger.info("Finished %s", name)
+        del nf
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    model_names = [m for m in model_keys if m in results]
-    merged = results[model_names[0]]
-    for name in model_names[1:]:
-        merged = merged.merge(
-            results[name][["unique_id", "ds", "cutoff", name]],
-            on=["unique_id", "ds", "cutoff"],
-            how="inner",
-        )
-
-    elapsed = time.perf_counter() - t0
-    logger.info("NeuralForecast sequential run completed in %.1fs", elapsed)
-    return merged, model_names
+    logger.info("NeuralForecast finished in %.1fs", time.perf_counter() - t0)
+    return merged.sort_values("ds").reset_index(drop=True), list(cfg.nf_models)
 
 
-def evaluate_by_horizon(
-    y_true: pd.Series,
-    predictions: dict[str, pd.Series],
-    y_pers: pd.Series,
-    eval_horizons: tuple[int, ...],
-) -> pd.DataFrame:
-    """Computes MAE, RMSE, and skill vs. persistence at specific forecast lead days."""
-    idx_df = y_true.index.to_frame(index=False)
-    lead_days = (idx_df["ds"] - idx_df["cutoff"]).dt.days.to_numpy()
+def collect_predictions(full_df, pred_c3, pred_nf, nf_model_names, cfg: Config, meta: DatasetMetadata) -> pd.DataFrame:
+    """One table in cm, indexed by forecast date: truth, baselines and all models."""
+    lookup = full_df.set_index("ds")
+    out = pred_nf.set_index("ds")[["cutoff", *nf_model_names]].copy()
+    c3 = pred_c3.set_index("ds")
+    if not c3.index.equals(out.index) or not (c3["cutoff"] == out["cutoff"]).all():
+        raise ValueError("Chronos and NeuralForecast windows do not line up.")
 
+    out[cfg.chronos_id] = c3["0.5"]
+    out["y_true"] = lookup.loc[out.index, "level"]
+    out["naive"] = out["cutoff"].map(lookup["level"])
+    out["climatology"] = lookup.loc[out.index, "clim"]
+    lead = (out.index.to_series() - out["cutoff"]).dt.days
+    anomaly_at_cutoff = out["cutoff"].map(lookup["level"] - lookup["clim"])
+    out["damped_persistence"] = out["climatology"] + anomaly_at_cutoff * meta.phi ** lead
+    return out
+
+
+def evaluate_by_horizon(preds: pd.DataFrame, names: list[str], horizons) -> pd.DataFrame:
+    lead = (preds.index.to_series() - preds["cutoff"]).dt.days
     rows = []
-    for h in eval_horizons:
-        mask = lead_days == h
-        if not mask.any():
+    for h in horizons:
+        part = preds[lead == h]
+        if part.empty:
             continue
-        yt = y_true.to_numpy()[mask]
-        yp = y_pers.to_numpy()[mask]
-        pers_rmse = float(np.sqrt(np.mean((yt - yp) ** 2)))
-
-        for name, preds in [("naive", y_pers), *predictions.items()]:
-            p = preds.to_numpy()[mask]
-            err = p - yt
-            mae = float(np.mean(np.abs(err)))
-            rmse = float(np.sqrt(np.mean(err**2)))
-            skill = 1.0 - (rmse / pers_rmse) if pers_rmse > 0 else np.nan
-            rows.append(
-                {
-                    "model": name,
-                    "horizon_days": h,
-                    "n": int(mask.sum()),
-                    "mae": mae,
-                    "rmse": rmse,
-                    "skill_vs_naive": skill,
-                }
-            )
+        naive_rmse = np.sqrt(((part["naive"] - part["y_true"]) ** 2).mean())
+        for name in names:
+            err = part[name] - part["y_true"]
+            rmse = np.sqrt((err ** 2).mean())
+            rows.append({"model": name, "horizon_days": h, "n": len(part), "mae": err.abs().mean(),
+                         "rmse": rmse, "skill_vs_naive": 1 - rmse / naive_rmse})
     return pd.DataFrame(rows)
 
 
-def evaluate_all_models(
-    full_df: pd.DataFrame,
-    pred_c3: pd.DataFrame,
-    pred_nf: pd.DataFrame,
-    nf_model_names: list[str],
-    cfg: Config,
-    meta: DatasetMetadata,
-    anomaly_dates: pd.DatetimeIndex,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Aligns predictions on the original raw scale against ground truth, persistence, and climatology."""
-    use_clim = bool(meta.has_climatology and cfg.clim_col)
-    logger.info(
-        "Evaluating forecasts against persistence%s (reconstructing raw scale=%s)...",
-        " and climatology" if use_clim else "",
-        meta.using_anomaly_target,
-    )
-    ds_lookup = full_df.set_index("ds")
-
-    pred_nf = pred_nf.copy()
-    pred_c3 = pred_c3.copy()
-    for df in (pred_nf, pred_c3):
-        for col in ("cutoff", "ds"):
-            df[col] = pd.to_datetime(df[col]).dt.as_unit("ns")
-
-    # Always evaluate on the original raw scale (level_cm)
-    pred_nf["y_true_raw"] = pred_nf["ds"].map(ds_lookup["y_raw"])
-    pred_nf["y_pers"] = pred_nf["cutoff"].map(ds_lookup["y_raw"])
-
-    if use_clim:
-        pred_nf["y_clim"] = pred_nf["ds"].map(ds_lookup[cfg.clim_col])
-        if pred_nf["y_clim"].isna().any():
-            logger.warning(
-                "Climatology column has NaNs; disabling climatology baseline."
-            )
-            use_clim = False
-
-    nf_indexed = pred_nf.set_index(["cutoff", "ds"]).sort_index()
-    c3_indexed = pred_c3.set_index(["cutoff", "ds"]).sort_index()
-
-    if not nf_indexed.index.equals(c3_indexed.index):
-        common = nf_indexed.index.intersection(c3_indexed.index)
-        logger.warning(
-            "Index mismatch between NeuralForecast (%d) and Chronos (%d); using %d shared rows.",
-            len(nf_indexed),
-            len(c3_indexed),
-            len(common),
-        )
-        nf_indexed = nf_indexed.loc[common]
-        c3_indexed = c3_indexed.loc[common]
-
-    y_true = nf_indexed["y_true_raw"]
-    y_pers = nf_indexed["y_pers"]
-    y_clim = nf_indexed["y_clim"] if use_clim else None
-
-    c3_pred = c3_indexed["0.5"]
-    if meta.using_anomaly_target and y_clim is not None:
-        c3_pred = c3_pred + y_clim
-
-    predictions: dict[str, pd.Series] = {cfg.chronos_id: c3_pred}
-    for name in nf_model_names:
-        p = nf_indexed[name]
-        if meta.using_anomaly_target and y_clim is not None:
-            p = p + y_clim
-        predictions[name] = p
-
+def evaluate_all_models(preds: pd.DataFrame, names: list[str], cfg: Config, anomaly_dates):
     summary = evaluate_with_and_without_anomalies(
-        y_true, predictions, anomaly_dates, y_clim=y_clim, y_pers=y_pers
+        preds["y_true"], {n: preds[n] for n in names}, anomaly_dates,
+        y_clim=preds["climatology"], y_pers=preds["naive"],
     )
-    horizon_summary = evaluate_by_horizon(
-        y_true, predictions, y_pers, cfg.eval_horizons
-    )
-    return summary, horizon_summary
+    return summary, evaluate_by_horizon(preds, names, cfg.eval_horizons)
 
 
-def main(cfg: Config = Config()) -> tuple[pd.DataFrame, pd.DataFrame]:
-    t_start = time.perf_counter()
-    logger.info("Starting evaluation pipeline for '%s'", cfg.data_path.stem)
+def compare_target_modes(train_df, val_df, cfg: Config, meta: DatasetMetadata, models=None) -> pd.DataFrame:
+    """Skill against persistence of the three neural setups, measured on the VALIDATION years.
 
-    anomaly_dates = load_anomaly_dates(cfg.anomaly_path)
+    The end of the training data is used for early stopping, so the test years stay out of the choice.
+    """
+    fit_df, stop_df = train_df.iloc[: -len(val_df)], train_df.iloc[-len(val_df):]
+    level = pd.concat([train_df, val_df]).set_index("ds")["level"]
+    tables = []
+    for mode in ("normal", "change", "damped"):
+        trial = replace(cfg, target_mode=mode, nf_models=tuple(models or cfg.nf_models))
+        preds, names = run_neuralforecast(fit_df, stop_df, val_df, trial, meta)
+        preds = preds.set_index("ds")
+        preds["y_true"] = level.loc[preds.index]
+        preds["naive"] = preds["cutoff"].map(level)
+        tables.append(evaluate_by_horizon(preds, names, cfg.eval_horizons).assign(target_mode=mode))
+    result = pd.concat(tables)
+    return result.pivot(index=["model", "target_mode"], columns="horizon_days", values="skill_vs_naive")
 
+
+def main(cfg: Config = Config()):
     train_df, val_df, test_df, meta = load_and_split_data(cfg)
     full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
-
     pred_c3 = run_chronos(train_df, val_df, test_df, cfg, meta)
-    pred_nf, nf_model_names = run_neuralforecast(
-        train_df, val_df, test_df, cfg, meta
-    )
+    pred_nf, nf_names = run_neuralforecast(train_df, val_df, test_df, cfg, meta)
 
-    summary, horizon_summary = evaluate_all_models(
-        full_df, pred_c3, pred_nf, nf_model_names, cfg, meta, anomaly_dates
-    )
+    preds = collect_predictions(full_df, pred_c3, pred_nf, nf_names, cfg, meta)
+    names = [cfg.chronos_id, *nf_names, "naive", "climatology", "damped_persistence"]
+    summary, horizons = evaluate_all_models(preds, names, cfg, load_anomaly_dates(cfg.anomaly_path))
 
-    cfg.out_path.parent.mkdir(parents=True, exist_ok=True)
+    Path(cfg.out_path).parent.mkdir(parents=True, exist_ok=True)
     summary.to_csv(cfg.out_path)
-    horizon_summary.to_csv(cfg.horizon_out_path, index=False)
-
-    logger.info(
-        "Saved evaluation summary to %s and horizon breakdown to %s (total time: %.1fs)",
-        cfg.out_path,
-        cfg.horizon_out_path,
-        time.perf_counter() - t_start,
-    )
-
-    print("\n=== OVERALL SUMMARY ===")
-    print(summary)
-    print("\n=== HORIZON BREAKDOWN (days 1, 7, 14, 30) ===")
-    print(horizon_summary.to_string(index=False))
-    return summary, horizon_summary
+    horizons.to_csv(cfg.horizon_out_path, index=False)
+    print(summary.to_string())
+    print(horizons.to_string(index=False))
+    return summary, horizons
 
 
 if __name__ == "__main__":
