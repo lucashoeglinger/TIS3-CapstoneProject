@@ -10,23 +10,22 @@ from pathlib import Path
 import time
 
 from chronos import Chronos3Pipeline
+from neuralforecast.losses.pytorch import BasePointLoss, HuberLoss
 from neuralforecast import NeuralForecast
 from neuralforecast.common._scalers import TemporalNorm
-from neuralforecast.losses.pytorch import MSE
 from neuralforecast.models import DLinear, NBEATS, NHITS, PatchTST, TFT, TiDE, TimesNet
 import numpy as np
 import pandas as pd
 import torch
 
 from utils.scoring import evaluate_with_and_without_anomalies, load_anomaly_dates
-
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
 CALENDAR = ["doy_sin", "doy_cos"]
 FUTR_MODELS = {"NHITS", "TFT", "TiDE"}
 MODELS = {"DLinear": DLinear, "NBEATS": NBEATS, "NHITS": NHITS, "PatchTST": PatchTST,
-          "TFT": TFT, "TiDE": TiDE, "TimesNet": TimesNet}
+          "TFT": TFT, "TiDE": TiDE}
 
 
 @dataclass(frozen=True)
@@ -234,7 +233,7 @@ def _build_model(name: str, cfg: Config, meta: DatasetMetadata):
         batch_size=cfg.batch_size, windows_batch_size=cfg.windows_batch_size,
         # `y` is already scaled globally; "change" mode swaps in LastValueNorm below.
         scaler_type="identity",
-        loss=MSE(), accelerator="gpu" if _use_cuda(cfg) else "cpu", devices=1, precision=cfg.precision,
+        loss=HuberLoss(), accelerator="gpu" if _use_cuda(cfg) else "cpu", devices=1, precision=cfg.precision,
         enable_progress_bar=False, enable_model_summary=False, enable_checkpointing=False, logger=False,
     )
     if name in FUTR_MODELS:
