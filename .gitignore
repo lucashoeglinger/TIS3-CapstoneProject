@@ -18,3 +18,7 @@ Dockerfile.*
 __pycache__/
 *.py[cod]   
 !Dockerfile.example
+
+
+#neural stufff
+lightning_logs/
