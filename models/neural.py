@@ -38,6 +38,7 @@ WEATHER_COLS = WEATHER_NUM + WEATHER_FLAGS
 
 LEVEL_DERIV_COLS = ["level_diff_1d", "level_diff_3d", "level_diff_7d"]
 AE_COL = "ae_score"
+TEMP_FCST_COL = "tavg_fcst"
 
 FUTR_MODELS = {"NHITS", "TFT", "TiDE"}
 HIST_MODELS = {"NHITS", "TFT", "TiDE"}  # NeuralForecast models supporting hist_exog_list
@@ -52,7 +53,7 @@ MODELS = {
 
 DEFAULT_MODEL_MODES: dict[str, str] = {
     "DLinear": "damped",
-    "TiDE": "damped",
+    "TiDE": "change",
     "PatchTST": "change",
     "NBEATS": "normal",
     "NHITS": "normal",
@@ -121,6 +122,9 @@ class Config:
     nudge_sigma: float = 5.0
     bedrock_id: str = "us.anthropic.claude-opus-5-5"
     aws_region: str = "eu-central-1"
+    use_temp_forecast: bool = False
+    temp_model_path: Path | None = None
+    temp_fcst_col: str = "tavg"
 
 
 @dataclass(frozen=True)
@@ -186,6 +190,70 @@ def _smooth_doy_mean(series_level: pd.Series, series_doy: pd.Series) -> pd.Serie
     by_day = by_day.bfill().ffill()
     wrapped = pd.concat([by_day.iloc[-15:], by_day, by_day.iloc[:15]])
     return wrapped.rolling(31, center=True, min_periods=1).mean().iloc[15:-15]
+
+
+def _futr_cols(cfg: Config) -> list[str]:
+    cols = list(CALENDAR)
+    if cfg.use_temp_forecast and cfg.temp_model_path is not None:
+        cols.append(TEMP_FCST_COL)
+    return cols
+
+
+def _build_temp_forecast_col(
+    df: pd.DataFrame,
+    raw_weather: pd.DataFrame,
+    cfg: Config,
+    train_end: int,
+) -> np.ndarray:
+    """Generates leak-free historical temperature forecasts via rolling cutoffs."""
+    target_idx = pd.DatetimeIndex(df["ds"])
+    inp = pd.DataFrame({
+        "unique_id": df["unique_id"].to_numpy(),
+        "ds": target_idx,
+        "y": raw_weather["tavg"].to_numpy(dtype=float),
+    })
+
+    # Silence PyTorch Lightning "Predicting" progress bar and INFO logs
+    logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
+    logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
+
+    nf_temp = NeuralForecast.load(str(cfg.temp_model_path))
+    for m in nf_temp.models:
+        m.trainer_kwargs["enable_progress_bar"] = False
+        m.trainer_kwargs["enable_model_summary"] = False
+        m.trainer_kwargs["logger"] = False
+
+    min_hist = 365  # GRU input_size=365
+
+    fc_parts = []
+    # Step forward in chunks of cfg.horizon (30 days)
+    # Only the first cfg.horizon days of each GRU forecast are kept
+    for pos in range(min_hist, len(inp), cfg.horizon):
+        hist_slice = inp.iloc[:pos]
+        pred = nf_temp.predict(df=hist_slice, verbose=False)
+        non_meta = [c for c in pred.columns if c not in {"unique_id", "ds"}]
+        col = cfg.temp_fcst_col if cfg.temp_fcst_col in pred.columns else non_meta[0]
+        pred = pred[["ds", col]].iloc[:cfg.horizon].rename(columns={col: "yhat"})
+        fc_parts.append(pred)
+
+    fc = pd.concat(fc_parts, ignore_index=True)
+    fc["ds"] = pd.to_datetime(fc["ds"]).dt.as_unit("ns")
+    s = fc.drop_duplicates(subset=["ds"], keep="last").set_index("ds")["yhat"].astype(float)
+
+    overlap = s.index.intersection(target_idx)
+    logger.info(
+        "Temp forecast (rolling): %d rows (%s to %s), overlap with df: %d / %d",
+        len(s), s.index.min(), s.index.max(), len(overlap), len(target_idx),
+    )
+
+    aligned = s.reindex(target_idx).ffill().bfill().fillna(0.0)
+
+    # Scale on training slice only
+    m = float(aligned.iloc[:train_end].mean())
+    std = float(aligned.iloc[:train_end].std())
+    if std == 0.0 or np.isnan(std):
+        std = 1.0
+    return np.nan_to_num(((aligned - m) / std).to_numpy(), nan=0.0)
 
 
 def _compute_climatology(df: pd.DataFrame, train_end: int, clim_window_years: int | None) -> pd.Series:
@@ -287,6 +355,10 @@ def load_and_split_data(cfg: Config):
         for flag in WEATHER_FLAGS:
             df[flag] = w[flag].to_numpy()
 
+    if cfg.use_temp_forecast and cfg.temp_model_path is not None:
+        raw_w = _load_weather(cfg, pd.DatetimeIndex(df["ds"])) if not cfg.use_weather else w
+        df[TEMP_FCST_COL] = _build_temp_forecast_col(df, raw_w, cfg, train_end)
+
     if cfg.use_level_derivs:
         for lag, col in ((1, "level_diff_1d"), (3, "level_diff_3d"), (7, "level_diff_7d")):
             diff = df["level"].diff(lag).fillna(0.0)
@@ -306,10 +378,11 @@ def load_and_split_data(cfg: Config):
     )
     logger.info(
         "%d days: train=%d val=%d test=%d | anomaly std=%.1f cm, lag-1 ACF=%.3f | "
-        "clim_win=%s | weather=%s | derivs=%s | ae=%s",
+        "clim_win=%s | weather=%s | derivs=%s | ae=%s | temp_fcst=%s",
         n, train_end, val_end - train_end, n - val_end, scale, phi,
         cfg.clim_window_years, cfg.use_weather, cfg.use_level_derivs,
         (cfg.use_ae and cfg.ae_score_path is not None),
+        (cfg.use_temp_forecast and cfg.temp_model_path is not None),
     )
     return df.iloc[:train_end].copy(), df.iloc[train_end:val_end].copy(), df.iloc[val_end:].copy(), meta
 
@@ -457,7 +530,7 @@ def _build_model(name: str, cfg: Config, meta: DatasetMetadata, mode: str):
         logger=False,
     )
     if name in FUTR_MODELS:
-        kwargs["futr_exog_list"] = CALENDAR
+        kwargs["futr_exog_list"] = _futr_cols(cfg)
     hist_cols = _hist_cols(cfg)
     if hist_cols and name in HIST_MODELS:
         kwargs["hist_exog_list"] = hist_cols
@@ -489,7 +562,7 @@ def run_neuralforecast(train_df, val_df, test_df, cfg: Config, meta: DatasetMeta
         nf = NeuralForecast(models=[_build_model(name, cfg, meta, mode)], freq="D")
         cols = ["unique_id", "ds", "y"]
         if name in FUTR_MODELS:
-            cols.extend(CALENDAR)
+            cols.extend(_futr_cols(cfg))
         if hist_cols and name in HIST_MODELS:
             cols.extend(hist_cols)
         cv = nf.cross_validation(
