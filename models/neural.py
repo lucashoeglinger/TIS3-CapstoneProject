@@ -1,10 +1,10 @@
 """Rolling-window river level forecasting: Chronos-3 vs. NeuralForecast models.
 
 Every prediction returned by this module is a water level in cm, indexed by forecast date.
-Weather features and autoencoder anomaly scores are strictly treated as historical (past-only)
-covariates to prevent leakage.
+Weather features, level derivatives, and autoencoder anomaly scores are strictly treated as
+historical (past-only) covariates to prevent leakage.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import gc
 import logging
 import os
@@ -12,17 +12,16 @@ from pathlib import Path
 import time
 
 from chronos import Chronos3Pipeline
-from neuralforecast.losses.pytorch import HuberLoss
+from dotenv import load_dotenv
 from neuralforecast import NeuralForecast
 from neuralforecast.common._scalers import TemporalNorm
+from neuralforecast.losses.pytorch import HuberLoss
 from neuralforecast.models import DLinear, NBEATS, NHITS, PatchTST, TFT, TiDE
 import numpy as np
 import pandas as pd
 import torch
 
 from utils.scoring import evaluate_with_and_without_anomalies, load_anomaly_dates
-
-from dotenv import load_dotenv
 
 load_dotenv()
 token = os.environ.get("HF_TOKEN")
@@ -32,10 +31,12 @@ logger = logging.getLogger(__name__)
 
 CALENDAR = ["doy_sin", "doy_cos"]
 RAW_WEATHER_NUM = ["tavg", "tmin", "tmax", "prcp", "snow", "wspd"]
-ROLLING_WEATHER_NUM = ["prcp_3d", "prcp_7d", "prcp_30d", "tavg_7d"]
+ROLLING_WEATHER_NUM = ["prcp_3d", "prcp_7d", "prcp_30d", "tavg_7d", "melt_proxy"]
 WEATHER_NUM = RAW_WEATHER_NUM + ROLLING_WEATHER_NUM
 WEATHER_FLAGS = [f"{c}_was_missing" for c in RAW_WEATHER_NUM]
 WEATHER_COLS = WEATHER_NUM + WEATHER_FLAGS
+
+LEVEL_DERIV_COLS = ["level_diff_1d", "level_diff_3d", "level_diff_7d"]
 AE_COL = "ae_score"
 
 FUTR_MODELS = {"NHITS", "TFT", "TiDE"}
@@ -47,6 +48,22 @@ MODELS = {
     "PatchTST": PatchTST,
     "TFT": TFT,
     "TiDE": TiDE,
+}
+
+DEFAULT_MODEL_MODES: dict[str, str] = {
+    "DLinear": "damped",
+    "TiDE": "damped",
+    "PatchTST": "change",
+    "NBEATS": "normal",
+    "NHITS": "normal",
+    "TFT": "change",
+}
+
+DEFAULT_ENSEMBLE_WEIGHTS: dict[str, float] = {
+    "chronos": 0.50,
+    "DLinear": 0.20,
+    "TiDE": 0.15,
+    "PatchTST": 0.15,
 }
 
 
@@ -87,13 +104,16 @@ class Config:
     nf_models: tuple[str, ...] = tuple(MODELS)
     use_weather: bool = True
     use_weather_in_chronos: bool = True
+    use_level_derivs: bool = True
     # Trailing window (in years) for adaptive, leak-free seasonal climatology.
     # Set to None to use the static training-only climatology.
     clim_window_years: int | None = 5
-    # "change": neural models predict the change from the latest measurement
-    # "damped": neural models learn a correction to damped persistence
-    # "normal": neural models predict the deviation from the seasonal normal
+    # Default mode for any model not overridden in `model_modes`
     target_mode: str = "change"
+    # Optional per-model target_mode overrides (set to {} to force `target_mode` for all models)
+    model_modes: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_MODEL_MODES))
+    # Ensemble weights over ("chronos" + NeuralForecast model names); automatically renormalized
+    ensemble_weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_ENSEMBLE_WEIGHTS))
     # Optional scenario adjustments of the Chronos forecast. Keep them off when benchmarking.
     nudge_note: str = ""
     nudge_amp: float = 0.0  # cm, added to the level
@@ -117,10 +137,16 @@ def _use_cuda(cfg: Config) -> bool:
     return cfg.device.startswith("cuda") and torch.cuda.is_available()
 
 
+def _mode_for_model(name: str, cfg: Config) -> str:
+    return cfg.model_modes.get(name, cfg.target_mode)
+
+
 def _hist_cols(cfg: Config) -> list[str]:
     cols: list[str] = []
     if cfg.use_weather:
         cols.extend(WEATHER_COLS)
+    if cfg.use_level_derivs:
+        cols.extend(LEVEL_DERIV_COLS)
     if cfg.use_ae and cfg.ae_score_path is not None:
         cols.append(AE_COL)
     return cols
@@ -141,10 +167,7 @@ def _robust_log_z(score: np.ndarray, reference: np.ndarray) -> np.ndarray:
 def _load_ae_causal_score(cfg: Config, target_index: pd.DatetimeIndex, train_end: int, val_end: int) -> np.ndarray:
     """Loads precomputed CAUSAL AE score, aligns to target_index, and scales on val_df only."""
     p = Path(cfg.ae_score_path)
-    if p.suffix == ".parquet":
-        a = pd.read_parquet(p)
-    else:
-        a = pd.read_csv(p)
+    a = pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p)
     if isinstance(a.index, pd.DatetimeIndex):
         a = a.rename_axis("ds").reset_index()
     a = a.set_index(pd.to_datetime(a["ds"])).sort_index()
@@ -220,12 +243,14 @@ def _load_weather(cfg: Config, target_index: pd.DatetimeIndex) -> pd.DataFrame:
     w["prcp_7d"] = w["prcp"].rolling(7, min_periods=1).sum()
     w["prcp_30d"] = w["prcp"].rolling(30, min_periods=1).sum()
     w["tavg_7d"] = w["tavg"].rolling(7, min_periods=1).mean()
+    # Simple snowmelt proxy: positive temperature * trailing 7-day average snowpack
+    w["melt_proxy"] = w["tavg"].clip(lower=0.0) * w["snow"].rolling(7, min_periods=1).mean()
 
     return w[WEATHER_COLS]
 
 
 def load_and_split_data(cfg: Config):
-    """Daily grid, adaptive leak-free climatology & training-only weather/AE scaling."""
+    """Daily grid, adaptive leak-free climatology & training-only weather/derivative/AE scaling."""
     raw = pd.read_parquet(cfg.data_path)
     if isinstance(raw.index, pd.DatetimeIndex):
         raw = raw.rename_axis("ds").reset_index()
@@ -262,6 +287,12 @@ def load_and_split_data(cfg: Config):
         for flag in WEATHER_FLAGS:
             df[flag] = w[flag].to_numpy()
 
+    if cfg.use_level_derivs:
+        for lag, col in ((1, "level_diff_1d"), (3, "level_diff_3d"), (7, "level_diff_7d")):
+            diff = df["level"].diff(lag).fillna(0.0)
+            s = float(diff.iloc[:train_end].std())
+            df[col] = diff / (s if s > 0.0 else 1.0)
+
     if cfg.use_ae and cfg.ae_score_path is not None:
         df[AE_COL] = _load_ae_causal_score(cfg, pd.DatetimeIndex(df["ds"]), train_end, val_end)
 
@@ -275,9 +306,10 @@ def load_and_split_data(cfg: Config):
     )
     logger.info(
         "%d days: train=%d val=%d test=%d | anomaly std=%.1f cm, lag-1 ACF=%.3f | "
-        "clim_win=%s | weather=%s | ae=%s | mode=%s",
+        "clim_win=%s | weather=%s | derivs=%s | ae=%s",
         n, train_end, val_end - train_end, n - val_end, scale, phi,
-        cfg.clim_window_years, cfg.use_weather, (cfg.use_ae and cfg.ae_score_path is not None), cfg.target_mode,
+        cfg.clim_window_years, cfg.use_weather, cfg.use_level_derivs,
+        (cfg.use_ae and cfg.ae_score_path is not None),
     )
     return df.iloc[:train_end].copy(), df.iloc[train_end:val_end].copy(), df.iloc[val_end:].copy(), meta
 
@@ -295,7 +327,7 @@ def run_chronos(train_df, val_df, test_df, cfg: Config, meta: DatasetMetadata) -
         cfg.chronos_id,
         device_map=cfg.device if _use_cuda(cfg) else "cpu",
         dtype=torch.bfloat16 if _use_cuda(cfg) else torch.float32,
-        token=token 
+        token=token,
     )
     full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
 
@@ -403,7 +435,7 @@ def _add_damped_persistence(model, phi: float) -> None:
     model.register_forward_hook(hook)
 
 
-def _build_model(name: str, cfg: Config, meta: DatasetMetadata):
+def _build_model(name: str, cfg: Config, meta: DatasetMetadata, mode: str):
     kwargs = dict(
         h=cfg.horizon,
         input_size=cfg.input_size,
@@ -432,12 +464,12 @@ def _build_model(name: str, cfg: Config, meta: DatasetMetadata):
     if name == "PatchTST":
         kwargs["revin"] = False
     model = MODELS[name](**kwargs)
-    if cfg.target_mode == "change":
+    if mode == "change":
         model.scaler = LastValueNorm()
-    elif cfg.target_mode == "damped":
+    elif mode == "damped":
         _add_damped_persistence(model, meta.phi)
-    elif cfg.target_mode != "normal":
-        raise ValueError(f"Unknown target_mode: {cfg.target_mode}")
+    elif mode != "normal":
+        raise ValueError(f"Unknown target_mode: {mode}")
     return model
 
 
@@ -446,21 +478,22 @@ def run_neuralforecast(train_df, val_df, test_df, cfg: Config, meta: DatasetMeta
     full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
     n_windows = len(_cutoff_positions(full_df, test_df, cfg))
     clim = full_df.set_index("ds")["clim"]
-    if cfg.target_mode == "change":
-        full_df = full_df.assign(y=(full_df["level"] - meta.level_mean) / meta.scale)
+    change_y = (full_df["level"] - meta.level_mean) / meta.scale
     torch.set_float32_matmul_precision("high")
 
     hist_cols = _hist_cols(cfg)
     merged = None
     for name in cfg.nf_models:
-        nf = NeuralForecast(models=[_build_model(name, cfg, meta)], freq="D")
+        mode = _mode_for_model(name, cfg)
+        model_df = full_df.assign(y=change_y) if mode == "change" else full_df
+        nf = NeuralForecast(models=[_build_model(name, cfg, meta, mode)], freq="D")
         cols = ["unique_id", "ds", "y"]
         if name in FUTR_MODELS:
             cols.extend(CALENDAR)
         if hist_cols and name in HIST_MODELS:
             cols.extend(hist_cols)
         cv = nf.cross_validation(
-            df=full_df[cols],
+            df=model_df[cols],
             n_windows=n_windows,
             step_size=cfg.step_size,
             val_size=len(val_df),
@@ -468,11 +501,11 @@ def run_neuralforecast(train_df, val_df, test_df, cfg: Config, meta: DatasetMeta
         ).reset_index()
         cv["ds"] = pd.to_datetime(cv["ds"]).dt.as_unit("ns")
         cv["cutoff"] = pd.to_datetime(cv["cutoff"]).dt.as_unit("ns")
-        offset = meta.level_mean if cfg.target_mode == "change" else cv["ds"].map(clim)
+        offset = meta.level_mean if mode == "change" else cv["ds"].map(clim)
         cv[name] = cv[name] * meta.scale + offset
         part = cv[["unique_id", "ds", "cutoff", name]]
         merged = part if merged is None else merged.merge(part, on=["unique_id", "ds", "cutoff"], validate="1:1")
-        logger.info("Finished %s", name)
+        logger.info("Finished %s (mode=%s)", name, mode)
         del nf
         gc.collect()
         if torch.cuda.is_available():
@@ -507,6 +540,16 @@ def collect_predictions(full_df, pred_c3, pred_nf, nf_model_names, cfg: Config, 
         nudge = is_anom * cfg.ae_nudge_alpha * trend_at_cutoff * decay
         for m in [cfg.chronos_id, *nf_model_names]:
             out[m] = out[m] + nudge
+
+    # Weighted ensemble across available configured models (zero extra training cost)
+    active_weights: dict[str, float] = {}
+    for key, w in cfg.ensemble_weights.items():
+        col = cfg.chronos_id if key == "chronos" else key
+        if w > 0 and col in out.columns:
+            active_weights[col] = w
+    if len(active_weights) >= 2:
+        total_w = sum(active_weights.values())
+        out["ensemble"] = sum((w / total_w) * out[col] for col, w in active_weights.items())
 
     return out
 
@@ -549,7 +592,7 @@ def compare_target_modes(train_df, val_df, cfg: Config, meta: DatasetMetadata, m
     level = pd.concat([train_df, val_df]).set_index("ds")["level"]
     tables = []
     for mode in ("normal", "change", "damped"):
-        trial = replace(cfg, target_mode=mode, nf_models=tuple(models or cfg.nf_models))
+        trial = replace(cfg, target_mode=mode, model_modes={}, nf_models=tuple(models or cfg.nf_models))
         preds, names = run_neuralforecast(fit_df, stop_df, val_df, trial, meta)
         preds = preds.set_index("ds")
         preds["y_true"] = level.loc[preds.index]
@@ -566,7 +609,11 @@ def main(cfg: Config = Config()):
     pred_nf, nf_names = run_neuralforecast(train_df, val_df, test_df, cfg, meta)
 
     preds = collect_predictions(full_df, pred_c3, pred_nf, nf_names, cfg, meta)
-    names = [cfg.chronos_id, *nf_names, "naive", "climatology", "damped_persistence"]
+    names = [cfg.chronos_id, *nf_names]
+    if "ensemble" in preds.columns:
+        names.append("ensemble")
+    names.extend(["naive", "climatology", "damped_persistence"])
+
     summary, horizons = evaluate_all_models(preds, names, cfg, load_anomaly_dates(cfg.anomaly_path))
 
     Path(cfg.out_path).parent.mkdir(parents=True, exist_ok=True)
