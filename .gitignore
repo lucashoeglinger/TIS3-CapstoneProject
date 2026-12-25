@@ -22,3 +22,7 @@ __pycache__/
 
 #neural stufff
 lightning_logs/
+
+#environment
+.env
+!.env.example
