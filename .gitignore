@@ -22,6 +22,7 @@ __pycache__/
 
 #neural stufff
 lightning_logs/
+weather_model_files/
 
 #environment
 .env
