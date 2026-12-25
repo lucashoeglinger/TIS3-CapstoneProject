@@ -1,7 +1,8 @@
 """Rolling-window river level forecasting: Chronos-3 vs. NeuralForecast models.
 
 Every prediction returned by this module is a water level in cm, indexed by forecast date.
-Weather features are strictly treated as historical (past-only) covariates to prevent leakage.
+Weather features and autoencoder anomaly scores are strictly treated as historical (past-only)
+covariates to prevent leakage.
 """
 from dataclasses import dataclass, replace
 import gc
@@ -21,6 +22,11 @@ import torch
 
 from utils.scoring import evaluate_with_and_without_anomalies, load_anomaly_dates
 
+from dotenv import load_dotenv
+
+load_dotenv()
+token = os.environ.get("HF_TOKEN")
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
@@ -30,6 +36,7 @@ ROLLING_WEATHER_NUM = ["prcp_3d", "prcp_7d", "prcp_30d", "tavg_7d"]
 WEATHER_NUM = RAW_WEATHER_NUM + ROLLING_WEATHER_NUM
 WEATHER_FLAGS = [f"{c}_was_missing" for c in RAW_WEATHER_NUM]
 WEATHER_COLS = WEATHER_NUM + WEATHER_FLAGS
+AE_COL = "ae_score"
 
 FUTR_MODELS = {"NHITS", "TFT", "TiDE"}
 HIST_MODELS = {"NHITS", "TFT", "TiDE"}  # NeuralForecast models supporting hist_exog_list
@@ -50,6 +57,15 @@ class Config:
     weather_path: Path = Path("../data/processed/weather.parquet")
     horizon_out_path: Path = Path("../data/outputs/kienstock_horizon_summary.csv")
     anomaly_path: Path = Path("../data/processed/kienstock_anomalies.parquet")
+    # Optional precomputed CAUSAL autoencoder score parquet (columns: ds, ae_score)
+    ae_score_path: Path | None = None
+    use_ae: bool = True
+    use_ae_in_chronos: bool = True
+    # Optional causal AE-gated nudge on forecast (keep 0.0 for unbiased benchmarking; tune on val_df)
+    ae_nudge_alpha: float = 0.0
+    ae_nudge_threshold: float = 2.0
+    ae_nudge_tau: float = 5.0  # exponential decay in days
+
     target_col: str = "level_cm"
     eval_horizons: tuple[int, ...] = (1, 3, 7, 14, 30)
     train_ratio: float = 0.70
@@ -101,6 +117,46 @@ def _use_cuda(cfg: Config) -> bool:
     return cfg.device.startswith("cuda") and torch.cuda.is_available()
 
 
+def _hist_cols(cfg: Config) -> list[str]:
+    cols: list[str] = []
+    if cfg.use_weather:
+        cols.extend(WEATHER_COLS)
+    if cfg.use_ae and cfg.ae_score_path is not None:
+        cols.append(AE_COL)
+    return cols
+
+
+def _robust_log_z(score: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """Log + median/MAD standardization using the validation reference distribution."""
+    eps = 1e-12
+    ref_valid = reference[~np.isnan(reference)]
+    if len(ref_valid) == 0:
+        return np.zeros_like(score, dtype=float)
+    ref = np.log(np.maximum(ref_valid, 0.0) + eps)
+    med = np.median(ref)
+    mad = np.median(np.abs(ref - med)) * 1.4826 + eps
+    return (np.log(np.maximum(score, 0.0) + eps) - med) / mad
+
+
+def _load_ae_causal_score(cfg: Config, target_index: pd.DatetimeIndex, train_end: int, val_end: int) -> np.ndarray:
+    """Loads precomputed CAUSAL AE score, aligns to target_index, and scales on val_df only."""
+    p = Path(cfg.ae_score_path)
+    if p.suffix == ".parquet":
+        a = pd.read_parquet(p)
+    else:
+        a = pd.read_csv(p)
+    if isinstance(a.index, pd.DatetimeIndex):
+        a = a.rename_axis("ds").reset_index()
+    a = a.set_index(pd.to_datetime(a["ds"])).sort_index()
+    a.index = a.index.as_unit("ns")
+    if AE_COL not in a.columns:
+        raise ValueError(f"AE score file {p} is missing column '{AE_COL}'")
+
+    raw = a[AE_COL].reindex(target_index).to_numpy(dtype=float)
+    logz = _robust_log_z(raw, raw[train_end:val_end])
+    return np.nan_to_num(logz, nan=0.0)
+
+
 def _smooth_doy_mean(series_level: pd.Series, series_doy: pd.Series) -> pd.Series:
     """Circular 31-day smoothed day-of-year mean."""
     by_day = series_level.groupby(series_doy).mean().reindex(range(1, 367)).interpolate()
@@ -110,12 +166,7 @@ def _smooth_doy_mean(series_level: pd.Series, series_doy: pd.Series) -> pd.Serie
 
 
 def _compute_climatology(df: pd.DataFrame, train_end: int, clim_window_years: int | None) -> pd.Series:
-    """Leak-free seasonal climatology.
-
-    - If clim_window_years is None: static day-of-year mean fit only on df.iloc[:train_end].
-    - Otherwise: for every year after the training split, recompute the smoothed DOY mean
-      using ONLY the trailing `clim_window_years` of past data (strictly before that year).
-    """
+    """Leak-free seasonal climatology."""
     doy = df["ds"].dt.dayofyear
     base_smooth = _smooth_doy_mean(df["level"].iloc[:train_end], doy.iloc[:train_end])
     if clim_window_years is None:
@@ -174,7 +225,7 @@ def _load_weather(cfg: Config, target_index: pd.DatetimeIndex) -> pd.DataFrame:
 
 
 def load_and_split_data(cfg: Config):
-    """Daily grid, adaptive leak-free climatology & training-only weather scaling."""
+    """Daily grid, adaptive leak-free climatology & training-only weather/AE scaling."""
     raw = pd.read_parquet(cfg.data_path)
     if isinstance(raw.index, pd.DatetimeIndex):
         raw = raw.rename_axis("ds").reset_index()
@@ -211,6 +262,9 @@ def load_and_split_data(cfg: Config):
         for flag in WEATHER_FLAGS:
             df[flag] = w[flag].to_numpy()
 
+    if cfg.use_ae and cfg.ae_score_path is not None:
+        df[AE_COL] = _load_ae_causal_score(cfg, pd.DatetimeIndex(df["ds"]), train_end, val_end)
+
     meta = DatasetMetadata(
         series_id=series_id,
         scale=scale,
@@ -220,9 +274,10 @@ def load_and_split_data(cfg: Config):
         weather_stds=weather_stds,
     )
     logger.info(
-        "%d days: train=%d val=%d test=%d | anomaly std=%.1f cm, lag-1 ACF=%.3f | clim_win=%s | weather=%s | mode=%s",
+        "%d days: train=%d val=%d test=%d | anomaly std=%.1f cm, lag-1 ACF=%.3f | "
+        "clim_win=%s | weather=%s | ae=%s | mode=%s",
         n, train_end, val_end - train_end, n - val_end, scale, phi,
-        cfg.clim_window_years, cfg.use_weather, cfg.target_mode,
+        cfg.clim_window_years, cfg.use_weather, (cfg.use_ae and cfg.ae_score_path is not None), cfg.target_mode,
     )
     return df.iloc[:train_end].copy(), df.iloc[train_end:val_end].copy(), df.iloc[val_end:].copy(), meta
 
@@ -240,11 +295,15 @@ def run_chronos(train_df, val_df, test_df, cfg: Config, meta: DatasetMetadata) -
         cfg.chronos_id,
         device_map=cfg.device if _use_cuda(cfg) else "cpu",
         dtype=torch.bfloat16 if _use_cuda(cfg) else torch.float32,
+        token=token 
     )
     full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)
 
-    use_w = cfg.use_weather and cfg.use_weather_in_chronos
-    ctx_cols = ["ds", "level", *(WEATHER_COLS if use_w else [])]
+    ctx_cols = ["ds", "level"]
+    if cfg.use_weather and cfg.use_weather_in_chronos:
+        ctx_cols.extend(WEATHER_COLS)
+    if cfg.use_ae and cfg.use_ae_in_chronos and AE_COL in full_df.columns:
+        ctx_cols.append(AE_COL)
 
     contexts, cutoffs = [], {}
     for i, pos in enumerate(_cutoff_positions(full_df, test_df, cfg)):
@@ -367,8 +426,9 @@ def _build_model(name: str, cfg: Config, meta: DatasetMetadata):
     )
     if name in FUTR_MODELS:
         kwargs["futr_exog_list"] = CALENDAR
-    if cfg.use_weather and name in HIST_MODELS:
-        kwargs["hist_exog_list"] = WEATHER_COLS
+    hist_cols = _hist_cols(cfg)
+    if hist_cols and name in HIST_MODELS:
+        kwargs["hist_exog_list"] = hist_cols
     if name == "PatchTST":
         kwargs["revin"] = False
     model = MODELS[name](**kwargs)
@@ -390,14 +450,15 @@ def run_neuralforecast(train_df, val_df, test_df, cfg: Config, meta: DatasetMeta
         full_df = full_df.assign(y=(full_df["level"] - meta.level_mean) / meta.scale)
     torch.set_float32_matmul_precision("high")
 
+    hist_cols = _hist_cols(cfg)
     merged = None
     for name in cfg.nf_models:
         nf = NeuralForecast(models=[_build_model(name, cfg, meta)], freq="D")
         cols = ["unique_id", "ds", "y"]
         if name in FUTR_MODELS:
             cols.extend(CALENDAR)
-        if cfg.use_weather and name in HIST_MODELS:
-            cols.extend(WEATHER_COLS)
+        if hist_cols and name in HIST_MODELS:
+            cols.extend(hist_cols)
         cv = nf.cross_validation(
             df=full_df[cols],
             n_windows=n_windows,
@@ -435,6 +496,18 @@ def collect_predictions(full_df, pred_c3, pred_nf, nf_model_names, cfg: Config, 
     lead = (out.index.to_series() - out["cutoff"]).dt.days
     anomaly_at_cutoff = out["cutoff"].map(lookup["level"] - lookup["clim"])
     out["damped_persistence"] = out["climatology"] + anomaly_at_cutoff * meta.phi ** lead
+
+    # Optional strictly causal AE-gated nudge (direction = past 3-day level trend at cutoff)
+    if cfg.ae_nudge_alpha != 0.0 and AE_COL in lookup.columns:
+        level_trend_3d = lookup["level"].diff(3).fillna(0.0)
+        score_at_cutoff = out["cutoff"].map(lookup[AE_COL])
+        trend_at_cutoff = out["cutoff"].map(level_trend_3d)
+        is_anom = (score_at_cutoff > cfg.ae_nudge_threshold).astype(float)
+        decay = np.exp(-lead / cfg.ae_nudge_tau)
+        nudge = is_anom * cfg.ae_nudge_alpha * trend_at_cutoff * decay
+        for m in [cfg.chronos_id, *nf_model_names]:
+            out[m] = out[m] + nudge
+
     return out
 
 

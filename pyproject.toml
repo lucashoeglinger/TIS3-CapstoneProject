@@ -10,6 +10,7 @@ requires-python = ">=3.14"
 dependencies = [
     "altx",
     "chronos-forecasting>=3.0.0",
+    "dotenv>=0.9.9",
     "geopandas>=1.2.1",
     "missingno>=0.5.2",
     "mlstm-kernels>=2.0.6",
