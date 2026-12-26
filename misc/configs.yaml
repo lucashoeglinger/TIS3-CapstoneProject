@@ -1,40 +1,66 @@
 project:
   name: "hydro-forecasting"
   seed: 42
-  target_column: "water_level_m"
-  # Defaults to local paths, overridden automatically in Docker/server via env vars
-  data_dir: ${DATA_DIR:./data}
-  output_dir: ${OUTPUT_DIR:./outputs}
+  target_column: "level_cm"
+  data_dir: ${DATA_DIR:../data}
+  output_dir: ${OUTPUT_DIR:../data/outputs}
+
+paths:
+  load_script: "utils/load_kienstock.py"
+  process_script: "utils/process.py"
+  raw_parquet: "kienstock_raw.parquet"
+  processed_dir: "processed"
+  clean_parquet: "processed/kienstock_clean.parquet"
+  anomaly_parquet: "processed/kienstock_anomalies.parquet"
+  summary_csv: "kienstock_eval_summary.csv"
+  horizons_csv: "kienstock_horizon_summary.csv"
 
 ingestion:
+  command: ${LOAD_CMD:build}
   station_ids: ["ST-101", "ST-104", "ST-209"]
-  frequency: "1H" # 1H = 1 hour
+  frequency: "1D"
 
 preprocessing:
-  max_gap_hours: 6
+  max_gap_days: 1
   outlier_z_threshold: 3.5
   altx:
     enabled: true
     adaptive_window: 24
     law_exponent: 1.5
 
-features:
-  lags: [1, 2, 3, 6, 12, 24]
-  rolling_windows: [6, 24, 72]
-  cyclical_time_encoding: true
-
 models:
   classical_ml:
-    enabled: true
+    enabled: false
     n_estimators: 500
     learning_rate: 0.03
     max_depth: 6
   neural:
     enabled: true
-    hidden_dim: 64
-    num_layers: 2
-    epochs: ${LSTM_EPOCHS:50}       # Easy override for quick local runs vs server
+    train_ratio: 0.70
+    val_ratio: 0.10
+    horizon: 30
+    step_size: 30
+    input_size: 90
+    eval_horizons: [1, 3, 7, 14, 30]
+    max_steps: ${MAX_STEPS:5000}
+    val_check_steps: 100
+    early_stop_patience_steps: 5
     batch_size: ${BATCH_SIZE:32}
+    windows_batch_size: 256
+    learning_rate: 0.001
+    precision: "32-true"
+    device: ${DEVICE:cuda}
+    chronos_id: ${CHRONOS_ID:amazon/chronos-3-large}
+    chronos_batch_size: 32
+    quantiles: [0.1, 0.5, 0.9]
+    nf_models: ["DLinear", "NBEATS", "NHITS", "PatchTST", "TFT", "TiDE"]
+    target_mode: "damped" # "damped" | "change" | "normal"
+    nudge_note: ""
+    nudge_amp: 0.0
+    nudge_peak: 15
+    nudge_sigma: 5.0
+    bedrock_id: "us.anthropic.claude-opus-5-5"
+    aws_region: "eu-central-1"
   statistical:
     enabled: false
     order: [2, 1, 2]
