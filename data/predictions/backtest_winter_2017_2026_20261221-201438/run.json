@@ -1,0 +1,22 @@
+{
+  "created": "2026-12-21T20:14:38",
+  "git": "a0566e7",
+  "packages": {
+    "scikit-learn": "1.9.1",
+    "xgboost": "3.5.0",
+    "lightgbm": "4.7.0",
+    "pandas": "3.1.0"
+  },
+  "command": "backtest",
+  "years": [
+    2017,
+    2026
+  ],
+  "origins": "winter",
+  "features": "level",
+  "models": [
+    "LightGBM",
+    "XGBoost",
+    "Ridge"
+  ]
+}
