@@ -205,7 +205,9 @@ def _build_temp_forecast_col(
     cfg: Config,
     train_end: int,
 ) -> np.ndarray:
-    """Generates leak-free historical temperature forecasts via rolling cutoffs."""
+    """Rolling temperature forecasts. Each block only gets the temperatures before it."""
+    from smn_weather_prediction import predict_neural
+
     target_idx = pd.DatetimeIndex(df["ds"])
     inp = pd.DataFrame({
         "unique_id": df["unique_id"].to_numpy(),
@@ -217,33 +219,30 @@ def _build_temp_forecast_col(
     logging.getLogger("pytorch_lightning").setLevel(logging.ERROR)
     logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
 
-    nf_temp = NeuralForecast.load(str(cfg.temp_model_path))
-    for m in nf_temp.models:
-        m.trainer_kwargs["enable_progress_bar"] = False
-        m.trainer_kwargs["enable_model_summary"] = False
-        m.trainer_kwargs["logger"] = False
-
     min_hist = 365  # GRU input_size=365
+    # Line the blocks up with the river test cutoffs (no leak)
+    start = min_hist + (len(inp) - min_hist) % cfg.horizon
 
-    fc_parts = []
-    # Step forward in chunks of cfg.horizon (30 days)
-    # Only the first cfg.horizon days of each GRU forecast are kept
-    for pos in range(min_hist, len(inp), cfg.horizon):
-        hist_slice = inp.iloc[:pos]
-        pred = nf_temp.predict(df=hist_slice, verbose=False)
-        non_meta = [c for c in pred.columns if c not in {"unique_id", "ds"}]
-        col = cfg.temp_fcst_col if cfg.temp_fcst_col in pred.columns else non_meta[0]
-        pred = pred[["ds", col]].iloc[:cfg.horizon].rename(columns={col: "yhat"})
-        fc_parts.append(pred)
+        # One series per block: its last 365 days, named after the block
+    blocks = pd.concat(
+        [inp.iloc[pos - min_hist:pos].assign(unique_id=f"{pos:07d}")
+         for pos in range(start, len(inp), cfg.horizon)],
+        ignore_index=True,
+    )
+    logger.info("Temp forecast: %d blocks in one call", blocks["unique_id"].nunique())
 
-    fc = pd.concat(fc_parts, ignore_index=True)
+    pred = predict_neural(None, str(cfg.temp_model_path), level=None, df=blocks).reset_index()
+    non_meta = [c for c in pred.columns if c not in {"unique_id", "ds", "index"}]
+    col = cfg.temp_fcst_col if cfg.temp_fcst_col in pred.columns else non_meta[0]
+    fc = (pred.sort_values(["unique_id", "ds"])
+          .groupby("unique_id").head(cfg.horizon)[["ds", col]]
+          .rename(columns={col: "yhat"}))
     fc["ds"] = pd.to_datetime(fc["ds"]).dt.as_unit("ns")
     s = fc.drop_duplicates(subset=["ds"], keep="last").set_index("ds")["yhat"].astype(float)
 
-    overlap = s.index.intersection(target_idx)
     logger.info(
         "Temp forecast (rolling): %d rows (%s to %s), overlap with df: %d / %d",
-        len(s), s.index.min(), s.index.max(), len(overlap), len(target_idx),
+        len(s), s.index.min(), s.index.max(), len(s.index.intersection(target_idx)), len(target_idx),
     )
 
     aligned = s.reindex(target_idx).ffill().bfill().fillna(0.0)
