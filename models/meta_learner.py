@@ -1,7 +1,8 @@
-"""Meta-learner for the January water level: combines the statistical, classical ML and neural runs.
+"""Meta-learner (stacking) for the January water level: a model learns from the forecasts of the
+two best statistical, classical ML and neural models.
 
-It reads predictions.parquet from their run folders. The combination method is chosen and fitted
-on the validation winters only; the test winters are scored afterwards.
+It reads predictions.parquet from their run folders. The two best models per family, the meta model and its
+parameters are chosen and fitted on the validation winters only; the test winters are scored afterwards.
 
 Run from the repository root (give one run folder per model family)::
 
@@ -18,6 +19,9 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 from scipy.optimize import linprog
+from sklearn.linear_model import Ridge
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 from models import classical_ml as cm
 from utils import viz
@@ -25,7 +29,7 @@ from utils import viz
 KEY = ["target_year", "issue_date", "date"]
 SKIP = {"Ensemble"}              # already a combination of other inputs
 MIN_WINTERS = 6                  # winters needed before a method is scored
-LEAD_BINS = [0, 7, 16, 99]       # leads 1-7, 8-16, 17+
+TOP_PER_FAMILY = 2
 
 
 def load(runs: list[Path]) -> pd.DataFrame:
@@ -43,10 +47,39 @@ def load(runs: list[Path]) -> pd.DataFrame:
     return wide
 
 
+def families(runs: list[Path]) -> dict[str, str]:
+    """{model: family} from the model_class column of the runs."""
+    preds = pd.concat([pd.read_parquet(Path(r) / "predictions.parquet", columns=["model", "model_class"])
+                       for r in runs]).drop_duplicates()
+    preds = preds[~preds["model"].isin(SKIP) & (preds["model_class"] != "baseline")]
+    return dict(zip(preds["model"], preds["model_class"].replace({"foundation": "neural"})))
+
+
+def best_per_family(X: pd.DataFrame, y: pd.Series, family: dict[str, str]) -> list[str]:
+    """The TOP_PER_FAMILY models with the lowest MAE in each family, judged on X, y only."""
+    mae = X.sub(y, axis=0).abs().mean().sort_values()
+    return [m for _, g in mae.groupby(mae.index.map(family)) for m in g.index[:TOP_PER_FAMILY]]
+
+
 def truth(wide: pd.DataFrame, clean: pd.DataFrame) -> pd.Series:
     obs = viz.observed_level(clean)
     obs.index = obs.index.astype("datetime64[ns]")
     return pd.Series(obs.reindex(wide.index.get_level_values("date")).to_numpy(), index=wide.index)
+
+
+def context(wide: pd.DataFrame, clean: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    """What the meta model sees besides the forecasts (all known on the issue date), and the
+    issue-day level."""
+    obs = viz.observed_level(clean)
+    obs.index = obs.index.astype("datetime64[ns]")
+    issue = wide.index.get_level_values("issue_date")
+    date = wide.index.get_level_values("date")
+    level = obs.reindex(issue).to_numpy()
+    mean30 = obs.rolling(30, min_periods=20).mean().reindex(issue).to_numpy()
+    angle = 2 * np.pi * date.dayofyear.to_numpy() / 365.25
+    ctx = pd.DataFrame({"lead": (date - issue).days, "level_minus_mean30": level - mean30,
+                        "doy_sin": np.sin(angle), "doy_cos": np.cos(angle)}, index=wide.index)
+    return ctx, level
 
 
 def convex_weights(X: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -62,52 +95,65 @@ def convex_weights(X: np.ndarray, y: np.ndarray) -> np.ndarray:
     return res.x[:k]
 
 
-def leads(wide: pd.DataFrame) -> np.ndarray:
-    days = (wide.index.get_level_values("date") - wide.index.get_level_values("issue_date")).days
-    return np.digitize(days, LEAD_BINS, right=True) - 1
+def stacking(make_model):
+    """A regression on the chosen forecasts. Inputs and target are changes from the issue-day
+    level, so the model also works at water levels it has not seen often."""
+    def fit(X, y, clean, models):
+        def table(new):
+            ctx, level = context(new, clean)
+            changes = new[models].sub(level, axis=0)
+            return ctx.assign(spread=changes.std(axis=1), **changes), level
+
+        train, level = table(X)
+        model = make_model().fit(train, y.to_numpy() - level)
+
+        def predict(new):
+            features, level_new = table(new)
+            return level_new + model.predict(features)
+        predict.model = model
+        return predict
+    return fit
 
 
-# Each method learns from (X, y) and returns a function X_new -> forecast.
-def fit_mean(X, y):
-    return lambda new: new.mean(axis=1).to_numpy()
+def _lightgbm():
+    from lightgbm import LGBMRegressor
+    return LGBMRegressor(n_estimators=200, learning_rate=0.02, num_leaves=7, min_child_samples=200,
+                         reg_lambda=10.0, objective="l1", random_state=cm.SEED, n_jobs=cm.N_JOBS, verbose=-1)
 
 
-def fit_median(X, y):
-    return lambda new: new.median(axis=1).to_numpy()
-
-
-def fit_best_single(X, y):
-    best = X.sub(y, axis=0).abs().mean().idxmin()
-    fit_best_single.weights = {best: 1.0}
-    return lambda new: new[best].to_numpy()
-
-
-def fit_weighted(X, y):
-    w = convex_weights(X.to_numpy(), y.to_numpy())
-    fit_weighted.weights = dict(zip(X.columns, w.round(4).tolist()))
-    return lambda new: new[X.columns].to_numpy() @ w
-
-
-def fit_weighted_by_lead(X, y):
-    group = leads(X)
-    w = {g: convex_weights(X[group == g].to_numpy(), y[group == g].to_numpy()) for g in np.unique(group)}
-    fit_weighted_by_lead.weights = {f"lead bin {g}": dict(zip(X.columns, v.round(4).tolist()))
-                                    for g, v in w.items()}
+def fit_weighted(X, y, clean, models):
+    w = convex_weights(X[models].to_numpy(), y.to_numpy())
 
     def predict(new):
-        out, new_group = np.empty(len(new)), leads(new)
-        for g, v in w.items():
-            out[new_group == g] = new.loc[new_group == g, X.columns].to_numpy() @ v
-        return out
+        return new[models].to_numpy() @ w
+    predict.weights = dict(zip(models, w.round(4).tolist()))
     return predict
 
 
-METHODS = {"Mean": fit_mean, "Median": fit_median, "Best single": fit_best_single,
-           "Weighted": fit_weighted, "Weighted by lead": fit_weighted_by_lead}
+def fit_mean(X, y, clean, models):
+    return lambda new: new[models].mean(axis=1).to_numpy()
 
 
-def expanding_validation(X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
-    """Forecast each validation winter with a method fitted on earlier winters only."""
+# The meta models that can be selected. The plain mean is only a reference.
+LEARNERS = {
+    "Stack Ridge": stacking(lambda: make_pipeline(StandardScaler(), Ridge(alpha=100.0))),
+    "Stack LightGBM": stacking(_lightgbm),
+    "Stack weights": fit_weighted,
+}
+METHODS = {**LEARNERS, "Mean of chosen": fit_mean}
+
+
+def fit_method(name, X, y, clean, family):
+    """Chooses the models and fits `name`, both on X, y only."""
+    models = best_per_family(X, y, family)
+    predict = METHODS[name](X, y, clean, models)
+    predict.models = models
+    return predict
+
+
+def expanding_validation(X: pd.DataFrame, y: pd.Series, clean: pd.DataFrame,
+                         family: dict[str, str]) -> pd.DataFrame:
+    """Forecast each validation winter with a meta model fitted on earlier winters only."""
     year = X.index.get_level_values("target_year")
     winters = sorted(year.unique())
     if len(winters) <= MIN_WINTERS:
@@ -115,8 +161,9 @@ def expanding_validation(X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
     out = []
     for winter in winters[MIN_WINTERS:]:
         past, now = year < winter, year == winter
-        out.append(pd.DataFrame({name: fit(X[past], y[past])(X[now]) for name, fit in METHODS.items()},
-                                index=X.index[now]))
+        out.append(pd.DataFrame(
+            {name: fit_method(name, X[past], y[past], clean, family)(X[now]) for name in METHODS},
+            index=X.index[now]))
     return pd.concat(out)
 
 
@@ -153,32 +200,33 @@ def main() -> None:
     if X.index.get_level_values("target_year").max() > cm.WINTER_TUNE_YEARS.stop - 1:
         raise ValueError("the validation runs contain test winters")
 
-    combined = expanding_validation(X, y)
+    family = families(a.validation)
+    combined = expanding_validation(X, y, clean, family)
     val_scores = score(combined.join(X), y, clean)
-    selected = val_scores.loc[val_scores.index.isin(METHODS), "mae_cm"].idxmin()
-    final = METHODS[selected](X, y)          # fitted on all validation winters
-    weights = getattr(METHODS[selected], "weights", None)
+    selected = val_scores.loc[val_scores.index.isin(LEARNERS), "mae_cm"].idxmin()
+    final = fit_method(selected, X, y, clean, family)     # fitted on all validation winters
+    weights = getattr(final, "weights", None)
     print("validation (each winter forecast from earlier winters):\n" + val_scores.to_string())
-    print(f"\nselected on validation: {selected}\nweights: {json.dumps(weights, indent=2)}")
+    print(f"\nselected on validation: {selected}\ninputs: {final.models}")
 
     run = cm.new_run_dir(cm.OUT_DIR, "meta")
     val_scores.to_csv(run / "validation_scores.csv")
 
     if a.test:
-        T = load(a.test)[X.columns]
+        T = load(a.test)[final.models]
         t_scores = score(T.assign(**{"Meta": final(T)}), truth(T, clean), clean)
         t_scores.to_csv(run / "test_scores.csv")
         print("\ntest:\n" + t_scores.to_string())
 
     if a.forecast:
-        F = load(a.forecast)[X.columns]
+        F = load(a.forecast)[final.models]
         dates = F.index.get_level_values("date")
         out = pd.DataFrame({"date": dates, "y_pred": final(F), "model": "Meta"})
         cm.write_january_csv(out, "Meta", run / "january.csv", a.year)
         print("\nJanuary forecast written")
 
     (run / "run.json").write_text(json.dumps(
-        {"selected": selected, "weights": weights, "inputs": list(X.columns),
+        {"selected": selected, "weights": weights, "inputs": final.models,
          "validation": [r.name for r in a.validation], "test": [r.name for r in a.test or []],
          "forecast": [r.name for r in a.forecast or []]}, indent=2))
     print(f"written to {run}")
