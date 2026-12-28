@@ -1,0 +1,24 @@
+{
+  "created": "2026-12-28T16:59:02",
+  "git": "c7aa5ea",
+  "packages": {
+    "scikit-learn": "1.9.1",
+    "xgboost": "3.5.0",
+    "lightgbm": "4.7.0",
+    "pandas": "3.1.0",
+    "statsmodels": "0.15.0"
+  },
+  "command": "backtest",
+  "models": [
+    "ARIMA",
+    "Decomposition + AR",
+    "SARIMAX",
+    "SARIMAX local"
+  ],
+  "train_years": 15,
+  "years": [
+    2017,
+    2026
+  ],
+  "origins": "winter"
+}
