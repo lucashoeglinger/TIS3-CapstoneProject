@@ -121,6 +121,20 @@ def _lightgbm():
                          reg_lambda=10.0, objective="l1", random_state=cm.SEED, n_jobs=cm.N_JOBS, verbose=-1)
 
 
+def _mlp():
+    """Small, strongly regularised network, averaged over 5 random starts. Inputs and target
+    are standardised."""
+    from sklearn.compose import TransformedTargetRegressor
+    from sklearn.ensemble import VotingRegressor
+    from sklearn.neural_network import MLPRegressor
+
+    nets = [(f"mlp{seed}", MLPRegressor(hidden_layer_sizes=(8,), alpha=3.0, learning_rate_init=0.003,
+                                        batch_size=256, max_iter=300, random_state=seed))
+            for seed in range(cm.SEED, cm.SEED + 5)]
+    return TransformedTargetRegressor(make_pipeline(StandardScaler(), VotingRegressor(nets)),
+                                      transformer=StandardScaler())
+
+
 def fit_weighted(X, y, clean, models):
     w = convex_weights(X[models].to_numpy(), y.to_numpy())
 
@@ -138,6 +152,7 @@ def fit_mean(X, y, clean, models):
 LEARNERS = {
     "Stack Ridge": stacking(lambda: make_pipeline(StandardScaler(), Ridge(alpha=100.0))),
     "Stack LightGBM": stacking(_lightgbm),
+    "Stack MLP": stacking(_mlp),
     "Stack weights": fit_weighted,
 }
 METHODS = {**LEARNERS, "Mean of chosen": fit_mean}
