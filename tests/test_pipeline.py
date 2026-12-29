@@ -91,7 +91,12 @@ def test_build_neural_config_coerces_types_and_paths(tmp_path: Path):
 # ---------------------------------------------------------------------------
 # 3. Data splitting & no-leakage climatology
 # ---------------------------------------------------------------------------
-def _make_daily_parquet(path: Path, n_days: int = 800, spike_last_day: float = 0.0) -> None:
+def _make_daily_parquet(
+    path: Path,
+    weather_path: Path,
+    n_days: int = 800,
+    spike_last_day: float = 0.0,
+) -> None:
     dates = pd.date_range("2020-01-01", periods=n_days, freq="D")
     t = np.arange(n_days, dtype=float)
     level = 200.0 + 40.0 * np.sin(2 * np.pi * t / 365.25) + 5.0 * np.sin(t / 7.0)
@@ -99,15 +104,38 @@ def _make_daily_parquet(path: Path, n_days: int = 800, spike_last_day: float = 0
     df = pd.DataFrame({"unique_id": "kienstock", "ds": dates, "level_cm": level})
     df.to_parquet(path, index=False)
 
+    weather_cols = [
+        "tavg",
+        "tmin",
+        "tmax",
+        "prcp",
+        "snow",
+        "wspd",
+        "tavg_was_missing",
+        "tmin_was_missing",
+        "tmax_was_missing",
+        "prcp_was_missing",
+        "snow_was_missing",
+        "wspd_was_missing",
+    ]
+    weather_df = pd.DataFrame(
+        {"ds": dates, **{col: np.zeros(n_days) for col in weather_cols}}
+    )
+    weather_df.to_parquet(weather_path, index=False)
 
 def test_load_and_split_data_no_overlap_and_no_future_leakage(tmp_path: Path):
     p_clean = tmp_path / "clean.parquet"
     p_spike = tmp_path / "spike.parquet"
-    _make_daily_parquet(p_clean, n_days=800, spike_last_day=0.0)
-    _make_daily_parquet(p_spike, n_days=800, spike_last_day=10_000.0)
+    p_weather = tmp_path / "weather.parquet"
+    _make_daily_parquet(p_clean, p_weather, n_days=800, spike_last_day=0.0)
+    _make_daily_parquet(p_spike, p_weather, n_days=800, spike_last_day=10_000.0)
 
-    train1, val1, test1, meta1 = load_and_split_data(Config(data_path=p_clean))
-    train2, val2, test2, meta2 = load_and_split_data(Config(data_path=p_spike))
+    train1, val1, test1, meta1 = load_and_split_data(
+        Config(data_path=p_clean, weather_path=p_weather)
+    )
+    train2, val2, test2, meta2 = load_and_split_data(
+        Config(data_path=p_spike, weather_path=p_weather)
+    )
 
     # Strict chronological split
     assert train1["ds"].max() < val1["ds"].min()
@@ -203,7 +231,14 @@ def test_collect_predictions_raises_on_misaligned_cutoffs():
             "clim": np.full(10, 100.0),
         }
     )
-    meta = DatasetMetadata(series_id="kienstock", scale=10.0, phi=0.8, level_mean=100.0)
+    meta = DatasetMetadata(
+        series_id="kienstock",
+        scale=10.0,
+        phi=0.8,
+        level_mean=100.0,
+        weather_means={},
+        weather_stds={},
+    )
     cfg = Config()
 
     pred_nf = pd.DataFrame(
