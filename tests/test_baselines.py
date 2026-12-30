@@ -1,3 +1,14 @@
+"""Tests for models/baselines.py.
+
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_baselines.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import numpy as np
 import pandas as pd
 import pytest
@@ -5,11 +16,16 @@ import pytest
 from models.baselines import drift, mean_forecast, moving_average, naive, seasonal_naive
 
 
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
 def df(vals, col="level_cm"):
     return pd.DataFrame({col: vals}, dtype="float64")
 
 
-
+# ----------------------------------------------------------------------------
+# Naive and seasonal naive
+# ----------------------------------------------------------------------------
 def test_naive_repeats_last_value():
     data = df([120.0, 135.0, 142.5])
     np.testing.assert_array_equal(naive(data, "level_cm", horizon=4), [142.5, 142.5, 142.5, 142.5])
@@ -45,7 +61,9 @@ def test_seasonal_naive_uses_trailing_cycle_only():
     np.testing.assert_array_equal(preds, [10.0, 20.0, 30.0])
 
 
-
+# ----------------------------------------------------------------------------
+# Mean, moving average and drift
+# ----------------------------------------------------------------------------
 def test_mean_forecast_mixed_positive_and_negative():
     # Ensures signed mean (-20 + 20 = 0) rather than mean of magnitudes
     data = df([-20.0, 20.0])
@@ -89,6 +107,11 @@ def test_drift_single_element_returns_nan():
         (drift, {}),
     ],
 )
+
+
+# ----------------------------------------------------------------------------
+# Shared behaviour
+# ----------------------------------------------------------------------------
 def test_baselines_shape_and_no_mutation(fn, kwargs):
     data = df([10.0, 20.0, 30.0, 40.0])
     original = data.copy()

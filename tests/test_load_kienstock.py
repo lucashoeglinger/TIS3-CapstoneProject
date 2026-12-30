@@ -1,10 +1,17 @@
-"""Tests for load_kienstock.py.
+"""Tests for utils/load_kienstock.py. No test touches the network: HTTP is replaced by a
+fake ``get``, and all file paths are redirected into pytest's tmp_path.
 
-No test touches the network: HTTP is replaced by a fake `get`, and all file paths
-(RAW, SNAPSHOTS, DAILY) are redirected into pytest's tmp_path.
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_load_kienstock.py -v
 """
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import io
 import zipfile
 
@@ -13,6 +20,7 @@ import pandas as pd
 import pytest
 
 import utils.load_kienstock as lk
+
 
 # ----------------------------------------------------------------------------
 # Helpers
@@ -102,7 +110,7 @@ def test_write_parquet_atomic_failed_write_keeps_old_file(tmp_path):
 
 
 # ----------------------------------------------------------------------------
-# Source 1: eHYD parsing & header checks
+# Source 1: eHYD parsing and header checks
 # ----------------------------------------------------------------------------
 def test_parse_ehyd_splits_header_and_data():
     header, s = lk.parse_ehyd(EHYD_TEXT.encode("utf-8"), "level_cm")
@@ -198,7 +206,7 @@ def test_check_ehyd_header_warns_when_unit_missing():
 
 
 # ----------------------------------------------------------------------------
-# Source 1: eHYD download + cache
+# Source 1: eHYD download and cache
 # ----------------------------------------------------------------------------
 def test_load_ehyd_loads_both_files_and_caches(tmp_path, monkeypatch):
     calls = []
@@ -410,16 +418,16 @@ def test_snapshots_daily_uses_vienna_calendar_day_and_averages(snapshot_env):
 
 
 # ----------------------------------------------------------------------------
-# Merge + seam check
+# Merge and seam check
 # ----------------------------------------------------------------------------
-D = pd.to_datetime
+to_date = pd.to_datetime
 
 
 def test_merge_by_priority_takes_first_available_and_records_source():
-    ehyd = pd.DataFrame({"level_cm": [100.0, np.nan]}, index=D(["2023-12-30", "2023-12-31"]))
-    danube = pd.DataFrame({"level_cm": [999.0, 200.0, 210.0]}, index=D(["2023-12-30", "2023-12-31", "2024-01-01"]))
-    noe = pd.DataFrame({"flow_m3s": [1300.0]}, index=D(["2023-12-31"]))
-    snap = pd.DataFrame({"level_cm": [555.0], "flow_m3s": [1500.0]}, index=D(["2024-01-01"]))
+    ehyd = pd.DataFrame({"level_cm": [100.0, np.nan]}, index=to_date(["2023-12-30", "2023-12-31"]))
+    danube = pd.DataFrame({"level_cm": [999.0, 200.0, 210.0]}, index=to_date(["2023-12-30", "2023-12-31", "2024-01-01"]))
+    noe = pd.DataFrame({"flow_m3s": [1300.0]}, index=to_date(["2023-12-31"]))
+    snap = pd.DataFrame({"level_cm": [555.0], "flow_m3s": [1500.0]}, index=to_date(["2024-01-01"]))
 
     out = lk.merge_by_priority(
         [("ehyd", ehyd), ("danubealert", danube), ("noe_csv", noe), ("ogc_snapshot", snap)],
@@ -436,8 +444,8 @@ def test_merge_by_priority_takes_first_available_and_records_source():
 
 
 def test_seam_report_reports_difference_on_overlap(capsys):
-    ehyd = pd.DataFrame({"level_cm": [100.0, 110.0]}, index=D(["2023-12-30", "2023-12-31"]))
-    danube = pd.DataFrame({"level_cm": [112.0, 130.0]}, index=D(["2023-12-31", "2024-01-01"]))
+    ehyd = pd.DataFrame({"level_cm": [100.0, 110.0]}, index=to_date(["2023-12-30", "2023-12-31"]))
+    danube = pd.DataFrame({"level_cm": [112.0, 130.0]}, index=to_date(["2023-12-31", "2024-01-01"]))
     lk.seam_report(ehyd, danube)
     out = capsys.readouterr().out
     assert "Seam check (level_cm, eHYD vs DanubeAlert) on 1 overlapping days" in out
@@ -446,8 +454,8 @@ def test_seam_report_reports_difference_on_overlap(capsys):
 
 
 def test_seam_report_warns_when_sources_do_not_overlap(capsys):
-    ehyd = pd.DataFrame({"level_cm": [100.0]}, index=D(["2023-12-30"]))
-    danube = pd.DataFrame({"level_cm": [100.0]}, index=D(["2024-01-02"]))
+    ehyd = pd.DataFrame({"level_cm": [100.0]}, index=to_date(["2023-12-30"]))
+    danube = pd.DataFrame({"level_cm": [100.0]}, index=to_date(["2024-01-02"]))
     lk.seam_report(ehyd, danube)
     assert "do not overlap" in capsys.readouterr().out
 
@@ -458,7 +466,7 @@ def test_seam_report_silent_if_column_missing(capsys):
 
 
 # ----------------------------------------------------------------------------
-# End to end: build() with all four sources faked at the HTTP layer
+# End to end: build() with all four sources faked
 # ----------------------------------------------------------------------------
 def test_build_end_to_end(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(lk, "RAW", tmp_path / "raw")

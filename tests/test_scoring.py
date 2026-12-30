@@ -1,3 +1,14 @@
+"""Tests for utils/scoring.py.
+
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_scoring.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import pytest
 import numpy as np
 import pandas as pd
@@ -6,6 +17,10 @@ from utils.scoring import (
     skill_score, threshold_event_scores, flood_peak_error, wmape,
 )   
 
+
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
 def s(vals, idx=None):
     if idx is None:
         idx = range(len(vals))
@@ -13,6 +28,10 @@ def s(vals, idx=None):
 
 # --- _valid_pair: alignment & filtering ---
 
+
+# ----------------------------------------------------------------------------
+# Metric tests
+# ----------------------------------------------------------------------------
 def test_valid_pair_drops_nan_and_inf():
     yt = s([1.0, np.nan, 3.0, np.inf])
     yp = s([2.0, 2.0, np.nan, 4.0])

@@ -1,28 +1,13 @@
-"""
-Autoencoder-based anomaly detection for the Kienstock water level and flow.
-
-Description
------------
-Unsupervised anomaly detection on the daily Kienstock time series (water
-level and flow). A sliding-window autoencoder is trained on the *whole*
-dataset (no train/test split) to reconstruct windows of the two series.
-Windows the model cannot reconstruct well (high reconstruction error) are
-unusual compared to the typical behaviour, e.g. floods or very low water.
-
-The reconstruction error is assigned back to every single day (average over
-all windows covering that day), separately for level and flow. The days above
-a quantile-based threshold are flagged as anomalies and grouped into events.
+r"""Autoencoder-based anomaly detection for the Kienstock water level and flow.
 
 Usage
 -----
-    # Install the dependencies (once)
-    uv add torch pandas pyarrow numpy matplotlib
+From the repository root:
 
-    # Run with the default settings (from the project root)
-    uv run python anomaly_autoencoder.py
+    uv run --locked python utils/anomaly_autoencoder.py
+    uv run --locked python utils/anomaly_autoencoder.py --help
 
-    # Run with custom settings
-    uv run python anomaly_autoencoder.py \
+    uv run --locked python utils/anomaly_autoencoder.py \
         --input data/processed/kienstock_clean.parquet \
         --output data/processed/kienstock_anomalies.parquet \
         --plot data/processed/kienstock_anomalies.png \
@@ -30,24 +15,30 @@ Usage
         --epochs 100 --batch-size 128 --learning-rate 0.001 \
         --quantile 0.99 --merge-gap-days 3 --seed 42
 
-    # Show all options
-    uv run python anomaly_autoencoder.py --help
+From a notebook (with the repository root as working directory):
 
-    # From a Jupyter notebook (file next to the notebook)
-    from anomaly_autoencoder import main
+    from utils.anomaly_autoencoder import main
     result, events = main(["--epochs", "50", "--quantile", "0.99"])
+
+Description
+-----------
+Unsupervised anomaly detection on the daily series. A sliding-window autoencoder
+is trained on the whole dataset (no train/test split) to reconstruct windows of
+level and flow. The reconstruction error is assigned back to every day (average
+over all windows covering it). Days above a quantile of that score are flagged
+and grouped into events.
 
 Output
 ------
-    - Parquet file with one row per day: the original values, the
-      reconstruction errors (level, flow, combined score) and the flag
-      `is_anomaly`.
-    - PNG plot of level, flow and anomaly score with the flagged days.
-    - Printed table of the detected anomaly events.
+A Parquet file with one row per day (values, errors, score, ``is_anomaly``), a PNG
+plot and a printed table of events. Because the model sees the whole series, the
+flags are for analysis and scoring, not causal model inputs.
 """
-
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import argparse
 from dataclasses import dataclass
 from pathlib import Path

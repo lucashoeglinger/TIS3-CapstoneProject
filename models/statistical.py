@@ -1,9 +1,26 @@
-"""Kienstock statistical forecasts (issue #10). Run from the repository root.
+"""Kienstock statistical forecasts (issue #10): ARIMA, Decomposition + AR, SARIMAX
+and SARIMAX local.
 
-uv run --frozen python -m models.statistical backtest --origins winter --years 2000 2016
-uv run --frozen python -m models.statistical backtest --years 2017 2026
-uv run --frozen python -m models.statistical forecast --validation PATH_TO_WINTER_RUN
+Usage
+-----
+From the repository root::
+
+    uv run --locked python -m models.statistical backtest --years 2007 2016                  # January, validation
+    uv run --locked python -m models.statistical backtest --years 2017 2026                  # January, test
+    uv run --locked python -m models.statistical backtest --origins winter --years 2000 2016
+    uv run --locked python -m models.statistical backtest --origins winter --years 2017 2026
+    uv run --locked python -m models.statistical forecast --validation PATH_TO_WINTER_VALIDATION_RUN
+    uv run --locked python -m models.statistical --help
+
+``forecast --refresh`` fetches missing recent levels from DanubeAlert in memory,
+without changing the tracked data files. ``--validation`` must point to the
+2000-2016 winter run; the model with the lowest MAE in it is selected.
+
+Experiments and results: misc/notebooks/05-statistical-models.ipynb
 """
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import argparse
 import json
 import sys
@@ -24,10 +41,17 @@ from utils import load_kienstock as loader
 from utils import process_kienstock as prep
 from utils import viz
 
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 MODELS = ["ARIMA", "Decomposition + AR", "SARIMAX", "SARIMAX local"]
 TRAIN_YEARS = 15
 
 
+# ----------------------------------------------------------------------------
+# Data preparation
+# ----------------------------------------------------------------------------
 def refresh_levels(clean, issue):
     """Append completed DanubeAlert days in memory, leaving tracked input files alone."""
     today = pd.Timestamp.now(tz=loader.TZ).tz_localize(None).normalize()
@@ -68,6 +92,9 @@ def history(clean, issue):
     return level
 
 
+# ----------------------------------------------------------------------------
+# Fit and predict
+# ----------------------------------------------------------------------------
 def fit_models(level):
     # ARIMA(3,0,0) learns the recent momentum and return towards the long-run mean.
     raw = ARIMA(level.to_numpy(), order=(3, 0, 0)).fit(method="burg")
@@ -123,6 +150,9 @@ def predict(fitted, level, dates):
     return {name: pred[steps - 1] for name, pred in zip(MODELS, values, strict=True)}
 
 
+# ----------------------------------------------------------------------------
+# Backtest and model selection
+# ----------------------------------------------------------------------------
 def fold(clean, cases):
     """Fit once per winter, updating only observations at the later origins."""
     cutoff = cases[0][1]
@@ -167,8 +197,12 @@ def select_model(validation):
     return errors.idxmin()
 
 
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["backtest", "forecast"])
     parser.add_argument("--years", nargs=2, type=int, default=[2007, 2016])
     parser.add_argument("--origins", choices=["january", "winter"], default="january")

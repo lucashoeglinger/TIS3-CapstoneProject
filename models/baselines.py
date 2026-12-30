@@ -1,7 +1,23 @@
+"""Simple baseline forecasts (naive, seasonal naive, mean, moving average, drift,
+structural). Each function takes a history DataFrame and returns ``horizon`` values.
+
+Usage
+-----
+This file is a library module: it is imported, not run. From the repository root::
+
+    uv sync --locked
+    uv run --locked pytest tests/test_baselines.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import numpy as np
 import pandas as pd
 
 
+# ----------------------------------------------------------------------------
+# Baseline forecasts
+# ----------------------------------------------------------------------------
 def naive(input_df, col, horizon):
     last_val = input_df[col].iloc[-1]
     return np.repeat(last_val, horizon)

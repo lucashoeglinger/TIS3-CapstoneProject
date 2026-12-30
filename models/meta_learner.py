@@ -1,16 +1,28 @@
-"""Meta-learner (stacking) for the January water level: a model learns from the forecasts of the
-two best statistical, classical ML and neural models.
+r"""Meta-learner (stacking) for the January water level: a model learns from the forecasts
+of the two best statistical, classical ML and neural models.
 
-It reads predictions.parquet from their run folders. The two best models per family, the meta model and its
-parameters are chosen and fitted on the validation winters only; the test winters are scored afterwards.
+Usage
+-----
+From the repository root, giving one run folder per model family::
 
-Run from the repository root (give one run folder per model family)::
-
-    uv run python -m models.meta_learner \\
-        --validation STAT_WINTER_VAL CLASSICAL_WINTER_VAL NEURAL_WINTER_VAL \\
-        --test       STAT_WINTER_TEST CLASSICAL_WINTER_TEST NEURAL_WINTER_TEST \\
+    uv run --locked python -m models.meta_learner \
+        --validation STAT_WINTER_VAL CLASSICAL_WINTER_VAL NEURAL_WINTER_VAL \
+        --test       STAT_WINTER_TEST CLASSICAL_WINTER_TEST NEURAL_WINTER_TEST \
         --forecast   STAT_FORECAST CLASSICAL_FORECAST NEURAL_FORECAST
+
+``--test`` and ``--forecast`` are optional. Results go to ``data/predictions/meta_<timestamp>/``.
+
+Description
+-----------
+It reads predictions.parquet from the run folders. The two best models per family,
+the meta model and its parameters are chosen and fitted on the validation winters
+only; the test winters are scored afterwards.
+
+Experiments and results: misc/notebooks/07_meta_learner.ipynb
 """
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import argparse
 import json
 from pathlib import Path
@@ -26,12 +38,19 @@ from sklearn.preprocessing import StandardScaler
 from models import classical_ml as cm
 from utils import viz
 
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 KEY = ["target_year", "issue_date", "date"]
 SKIP = {"Ensemble"}              # already a combination of other inputs
 MIN_WINTERS = 6                  # winters needed before a method is scored
 TOP_PER_FAMILY = 2
 
 
+# ----------------------------------------------------------------------------
+# Data loading
+# ----------------------------------------------------------------------------
 def load(runs: list[Path]) -> pd.DataFrame:
     """One row per forecast case, one column per model."""
     preds = pd.concat([pd.read_parquet(Path(r) / "predictions.parquet") for r in runs], ignore_index=True)
@@ -56,7 +75,7 @@ def families(runs: list[Path]) -> dict[str, str]:
 
 
 def best_per_family(X: pd.DataFrame, y: pd.Series, family: dict[str, str]) -> list[str]:
-    """The TOP_PER_FAMILY models with the lowest MAE in each family, judged on X, y only."""
+    """The TOP_PER_FAMILY models with the lowest MAE in each family, judged on x, y only."""
     mae = X.sub(y, axis=0).abs().mean().sort_values()
     return [m for _, g in mae.groupby(mae.index.map(family)) for m in g.index[:TOP_PER_FAMILY]]
 
@@ -82,6 +101,9 @@ def context(wide: pd.DataFrame, clean: pd.DataFrame) -> tuple[pd.DataFrame, np.n
     return ctx, level
 
 
+# ----------------------------------------------------------------------------
+# Meta models
+# ----------------------------------------------------------------------------
 def convex_weights(X: np.ndarray, y: np.ndarray) -> np.ndarray:
     """Weights >= 0 that sum to 1 and minimise the absolute error (solved as a linear program)."""
     n, k = X.shape
@@ -158,8 +180,11 @@ LEARNERS = {
 METHODS = {**LEARNERS, "Mean of chosen": fit_mean}
 
 
+# ----------------------------------------------------------------------------
+# Validation and scoring
+# ----------------------------------------------------------------------------
 def fit_method(name, X, y, clean, family):
-    """Chooses the models and fits `name`, both on X, y only."""
+    """Chooses the models and fits `name`, both on x, y only."""
     models = best_per_family(X, y, family)
     predict = METHODS[name](X, y, clean, models)
     predict.models = models
@@ -199,6 +224,9 @@ def score(forecasts: pd.DataFrame, y: pd.Series, clean: pd.DataFrame) -> pd.Data
                          "winters_better": (diff < 0).sum(), "winters": len(diff)}).sort_values("mae_cm").round(2)
 
 
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--validation", nargs="+", type=Path, required=True)
@@ -228,15 +256,15 @@ def main() -> None:
     val_scores.to_csv(run / "validation_scores.csv")
 
     if a.test:
-        T = load(a.test)[final.models]
-        t_scores = score(T.assign(**{"Meta": final(T)}), truth(T, clean), clean)
+        test_forecasts = load(a.test)[final.models]
+        t_scores = score(test_forecasts.assign(**{"Meta": final(test_forecasts)}), truth(test_forecasts, clean), clean)
         t_scores.to_csv(run / "test_scores.csv")
         print("\ntest:\n" + t_scores.to_string())
 
     if a.forecast:
-        F = load(a.forecast)[final.models]
-        dates = F.index.get_level_values("date")
-        out = pd.DataFrame({"date": dates, "y_pred": final(F), "model": "Meta"})
+        new_forecasts = load(a.forecast)[final.models]
+        dates = new_forecasts.index.get_level_values("date")
+        out = pd.DataFrame({"date": dates, "y_pred": final(new_forecasts), "model": "Meta"})
         cm.write_january_csv(out, "Meta", run / "january.csv", a.year)
         print("\nJanuary forecast written")
 

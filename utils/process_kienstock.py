@@ -1,27 +1,44 @@
 #!/usr/bin/env python3
-"""Kienstock processing pipeline.
+r"""Kienstock processing pipeline: raw daily Parquet -> cleaned series and features.
 
-raw daily Parquet (from load_kienstock.py; processing starts at 1978-01-01)
-    -> 1. load      read + normalise the index; drop the 1976-1977 level-only period
-    -> 2. validate  quality report (gaps, seams, ranges, jumps)
-    -> 3. clean     full daily calendar, drop provisional day, fill short gaps
-    -> 4. features  climatology, anomaly, lags, rolling stats, calendar
+Usage
+-----
+From the repository root:
 
-Run (from the folder that holds the raw parquet (`clean/`)):
-    uv run python process_kienstock.py build
-    uv run python process_kienstock.py build --raw data/clean/kienstock_daily.parquet --out data/processed
+    uv run --locked python utils/process_kienstock.py build \
+        --raw data/clean/kienstock_daily.parquet --out data/processed
 
-Re-run it whenever load_kienstock.py has refreshed the raw file: every output is
-rebuilt from scratch, so there is no state to keep in sync.
+    # interpolate gaps of at most 1 day instead of the default 3
+    uv run --locked python utils/process_kienstock.py build \
+        --raw data/clean/kienstock_daily.parquet --out data/processed --max-gap 1
+
+``--raw`` defaults to ``kienstock_daily.parquet`` in the current folder, so pass it
+when running from the repository root.
+
+Steps
+-----
+1. load      read and normalise the index, start at 1978-01-01 (first flow data)
+2. validate  quality report (gaps, seams, ranges, jumps)
+3. clean     full daily calendar, mask the provisional day, fill short gaps
+4. features  climatology, anomaly, lags, rolling statistics, calendar
+
+Output
+------
+kienstock_clean.parquet, kienstock_features.parquet, kienstock_climatology.parquet
+and quality_report.json. Every output is rebuilt from scratch on each run.
 """
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import argparse
 import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
 
 # ----------------------------------------------------------------------------
 # Config
@@ -325,6 +342,9 @@ def build(raw: Path, out_dir: Path, max_gap: int) -> None:
     print(f"written to : {out_dir.resolve()}")
 
 
+# ----------------------------------------------------------------------------
+# Command line
+# ----------------------------------------------------------------------------
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("command", choices=["build"])

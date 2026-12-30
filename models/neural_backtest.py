@@ -1,10 +1,33 @@
 """January and winter backtests for Chronos-3 and the neural models, with the same folds,
 start dates and baselines as models/classical_ml.py.
 
-Each fold only sees data up to its cutoff: scaling and the seasonal normal are refitted, and
-each forecast only gets the history up to its start date. The saved GRU temperature forecast
-is switched off, because its training period is unknown.
+Usage
+-----
+There is no command-line interface; call ``backtest`` from Python. From the
+repository root (needs Hugging Face access, a GPU is strongly recommended)::
+
+    uv run --locked python -c "
+    from pathlib import Path
+    from models import neural as nm, neural_backtest as nbt
+    from utils import viz
+    data = Path('data/processed')
+    cfg = nm.Config(data_path=data / 'kienstock_clean.parquet',
+                    weather_path=data / 'weather.parquet', input_size=180)
+    nbt.backtest(viz.load_processed()['clean'], cfg, list(range(2017, 2027)), 'january')
+    "
+
+Use ``'winter'`` instead of ``'january'`` for the winter backtest. Each call writes
+``data/predictions/neural_<origins>_<first>_<last>_<timestamp>/predictions.parquet``.
+
+Description
+-----------
+Each fold only sees data up to its cutoff: scaling and the seasonal normal are
+refitted, and each forecast only gets the history up to its start date. The saved
+GRU temperature forecast is switched off, because its training period is unknown.
 """
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 from dataclasses import replace
 from pathlib import Path
 import tempfile
@@ -18,11 +41,18 @@ from models import classical_ml as cm
 from models import neural as nm
 from utils import viz
 
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 HORIZON = 32                                     # 30 Dec -> 31 Jan
 NEURAL_MODELS = ("DLinear", "TiDE", "PatchTST")  # the ensemble members
 EARLY_STOP_DAYS = 730                            # end of each training period
 
 
+# ----------------------------------------------------------------------------
+# Folds and backtest
+# ----------------------------------------------------------------------------
 def load_chronos(cfg):
     cuda = nm._use_cuda(cfg)
     return nm.Chronos3Pipeline.from_pretrained(
