@@ -103,6 +103,10 @@ Weather comes from four stations (Kienstock, Innsbruck, Bad Ischl, Liezen) throu
 | **Daniel Sander Gassner** | Statistical models, project slide deck | `models/statistical.py` |
 | **Levente László Pocsay** | Anomaly detection, data cleaning, feature engineering | `utils/load_kienstock.py`, `utils/process_kienstock.py`, `utils/anomaly_autoencoder.py` |
 
+## AI use
+
+This project was completed with the use of different LLM models, using mostly Google Gemini and Claude 5.5/5.6 models. These models have helped with keeping some sanity for January, in order to survive this semester.
+
 
 ## License
 
