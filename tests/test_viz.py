@@ -1,7 +1,15 @@
-"""Tests for utils/viz.py on synthetic data (no files needed).
+"""Tests for utils/viz.py on synthetic data (no files needed): the numbers behind the plots
+(leakage, lead times, common cases, ranking), then a smoke test of every plot function.
 
-Checks the numbers behind the plots (leakage, lead times, common cases, ranking),
-then smoke-tests every plot function."""
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_viz.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import warnings
 
 import matplotlib
@@ -16,6 +24,10 @@ import pytest
 from utils import process_kienstock as prep
 from utils import viz
 
+
+# ----------------------------------------------------------------------------
+# Helpers and fixtures
+# ----------------------------------------------------------------------------
 YEARS = [2024, 2025, 2026]
 IMPUTED_JAN_DAY = pd.Timestamp("2025-01-10")
 

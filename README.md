@@ -1,159 +1,114 @@
-# Time Series Analysis & Forecasting Pipeline
+# Time Series Analysis and Forecasing for the Danube
 
-Welcome to our Time Series Analysis & Forecasting project! This repository houses an end-to-end framework built to ingest real-world temporal data, clean up messy gauge/sensor inputs, generate features, and run an ensemble of diverse models (from classical statistics to deep learning) to produce reliable forecasts.
+Welcome to our capstone project for course Time Series Analysis (TIS3IL) at FH OÖ Hagenberg.
 
----
+We forecast the **daily mean water level (cm) of the Danube at the Kienstock gauge** (HZB 207357) for every day from **1 to 31 January 2027**. The level limits how deep an inland barge can be loaded, so a forecast helps to plan cargo and capacity. The real forecast uses data up to 30 December 2026 and is submitted on 31 December.
 
-## What Is the Goal?
+## How it works
 
-In real-world time-series tasks (like river flow, hydrologic monitoring, and environmental modeling), sensor data is rarely clean. Missing values, sudden spikes, and environmental noise are standard. 
-
-This system handles those challenges through a structured, modular pipeline:
-1. **Ingest & Clean:** Pulls raw data from river gauges and weather forecast feeds, running automated anomaly checks to handle missing or extreme values.
-2. **Transform & Engineer:** Prepares the data using rolling windows, lag features, and domain-specific transformations (**AltX**).
-3. **Multi-Model Ensemble:** Trains classical ML models, neural networks, and statistical methods in parallel.
-4. **Meta-Learner Stacking:** Combines individual predictions through a meta-learner/stacking layer to output a single, refined 31-day horizon forecast.
-
----
-
-## System Architecture
-
-The pipeline follows a two-tier logical flow:
-
-![Some very descriptive alt text](./misc/architecturediagramm.png)
-
-### Flow Breakdowns
-* **Data Sources:** Ingests raw historical river gauge levels and weather forecast data.
-* **Data Quality Check:** Evaluates raw sensor data. If values are clean, they pass directly to feature engineering. If gaps or corrupted spikes exist, the system automatically runs imputation and outlier correction routines.
-* **Feature Engineering:** Generates auto-correlated lag terms, rolling window metrics, and exogenous weather alignments.
-* **Modeling Zoo:** Runs LightGBM/XGBoost, LSTM neural nets, and Statsmodels (ARIMA/SARIMAX) concurrently.
-* **Ensembling:** A meta-learner layer blends sub-model outputs into a final stacked forecast.
-
----
-
-## Special Focus: AltX (Adaptive Law-Based Transformation)
-
-Located in `utils/altx.py`, **AltX** is an integration wrapper for the open-source `altx` Python library (`dcintlab/altx`). It leverages adaptive law-based feature representation for high-precision **Time Series Classification (TSC)** (But could also theoretically be used for **Anomaly Detection**) and non-linear feature extraction in physical and environmental dynamics.
-
-Unlike standard static transformations or fixed-window embeddings, AltX converts raw time series data into a linearly separable feature space using variable-length shifted time windows:
-
-* **Variable-Length Shifted Windows:** Parameters $R$ (window length), $L$ (embedding dimension), and $K$ (shift step) map local temporal dynamics across multiple scales simultaneously.
-* **Flexible Extraction Operators:** Computes specialized statistical features per partition—such as local row-wise percentiles ($p$), mean partition values (`mean_all`), variance (`var`), excess kurtosis, and $n$-th order moments.
-* **PyTorch & GPU Acceleration:** Native CUDA execution through PyTorch tensors ensures minimal computational overhead during large-scale training and dataset transformations.
-* **Production Integration:** Includes built-in model serialization (`save`/`load`), missing-length padding routines, and formatted dataset exports (`CSV` appending) for seamless pipeline integration.
-
-## 📜 References
-
-1. M. T. Kurbucz, B. Hajós, B. P. Halmos, V. Á. Molnár, and A. Jakovác, *"Adaptive law-based feature representation for time series classification,"* **Scientific Reports**, vol. 15, no. 1, p. 41775, 2025. [DOI: 10.1038/s41598-025-25667-0](https://doi.org/10.1038/s41598-025-25667-0)
-2. B. P. Halmos, B. Hajós, V. Á. Molnár, M. T. Kurbucz, and A. Jakovác, *"altx: a python package for adaptive law-based transformation in time series classification,"* **Machine Learning: Science and Technology**, vol. 7, no. 1, p. 015034, 2026. [DOI: 10.1088/2632-2153/ae3e4f](https://doi.org/10.1088/2632-2153/ae3e4f)
-
-<details>
-<summary><b>BibTeX</b></summary>
-
-```bibtex
-@article{kurbucz2025adaptive,
-  title     = {Adaptive law-based feature representation for time series classification},
-  author    = {Kurbucz, Marcell T and Haj{\'o}s, Bal{\'a}zs and Halmos, Bal{\'a}zs P and Moln{\'a}r, Vince {\'A} and Jakov{\'a}c, Antal},
-  journal   = {Scientific Reports},
-  volume    = {15},
-  number    = {1},
-  pages     = {41775},
-  year      = {2025},
-  publisher = {Nature Publishing Group UK London},
-  doi       = {10.1038/s41598-025-25667-0}
-}
-
-@article{halmos2026altx,
-  title     = {altx: a python package for adaptive law-based transformation in time series classification},
-  author    = {Halmos, Bal{\'a}zs P and Haj{\'o}s, Bal{\'a}zs and Moln{\'a}r, Vince {\'A} and Kurbucz, Marcell T and Jakov{\'a}c, Antal},
-  journal   = {Machine Learning: Science and Technology},
-  volume    = {7},
-  number    = {1},
-  pages     = {015034},
-  year      = {2026},
-  month     = {feb},
-  publisher = {IOP Publishing},
-  doi       = {10.1088/2632-2153/ae3e4f}
-}
+```mermaid
+flowchart LR
+    A[eHYD, DanubeAlert,<br>NOE, pegel_aktuell] --> B[utils/load_kienstock.py]
+    B --> C[utils/process_kienstock.py<br>clean + features]
+    W[Weather stations] --> M
+    W --> N
+    C --> S[Statistical models]
+    C --> M[Classical ML]
+    C --> N[Chronos-3 + neural models]
+    S --> T[Meta-learner]
+    M --> T
+    N --> T
+    T --> F[january.csv]
+    C --> AE[Anomaly autoencoder<br>analysis and scoring]
 ```
-</details>
 
----
+Weather is optional for the classical models (the default uses the water level only).
 
-## Repository Structure
 
-The project is organized into four core directories to keep code modular and readable:
+## Repository structure
 
 ```text
 .
-├── src/                        # Core application code
-│   ├── ingestion.py            # Connectors for River Gauges & Weather data
-│   ├── features.py             # Lags, rolling windows, and temporal embeddings
-│   └── pipeline.py             # Pipeline execution and orchestration
-│
-├── utils/                      # Helper & Transformation Utilities
-│   ├── altx.py                 # Adaptive Law-Based Transformation (AltX) module
-│   ├── data_cleaning.py        # Anomaly detection, gap-filling, and outlier removal
-│   └── metrics.py              # Loss functions and evaluation metrics (MAE, RMSE, MAPE)
-│
-├── models/                     # Model architectures & Ensembling
-│   ├── classical_ml.py         # LightGBM / XGBoost regressors
-│   ├── neural.py               # Deep learning architectures (LSTM)
-│   ├── statistical.py          # Statsmodels routines (ARIMA / SARIMAX)
-│   └── meta_learner.py         # Stacking ensembler & weighted blending layer
-│
-├── misc/                       # Notebooks, assets, and configs
-│   ├── docs/                   # Documentation (e.g., Pitch document, final slide deck)
-│   ├── architecture_diagram.png# High-level architecture visuals
-│   ├── configs.yaml            # Project parameters and hyperparameter options
-│   └── notebooks/              # Prototyping and exploratory notebooks
-│
-├── scripts/                       # Notebooks, assets, and configs
-│   ├── docs/                   # Documentation (e.g., Pitch document, final slide deck)
-│   └── startup.sh              # Shell script to start home server training
-│ 
-├── Dokerfile                   # Dockerfile for server config management
-├── Citation.cff                # Citation Requirements
-├── LICENSE                     # Modified MIT and Common Clause License
-└── README.md                   # Project documentation
+├── utils/            data loading, cleaning, anomaly detection, scoring, plots
+├── models/           baselines, statistical, classical ML, neural, meta-learner
+├── src/              YAML-driven pipeline entry point
+├── tests/            pytest suite
+├── misc/             notebooks, config, pitch, design diagram
+├── data/             raw, merged and processed data, saved forecast runs
+├── scripts/          container start-up script
+├── docs/             submission runbook and known issues
+├── .github/          test workflow (runs on pushes and pull requests to main)
+├── Dockerfile.example
+├── pyproject.toml    dependencies (locked in uv.lock)
+├── CITATION.cff
+└── LICENSE
 ```
----
 
-## Quick Start
+Each main folder has its own README.
 
-### 1. Installation
-Clone the repository and set up a virtual environment:
+## Quick start
+
+You need [uv](https://docs.astral.sh/uv/). It installs Python 3.14 and the locked dependencies.
+The full install takes several GB because of PyTorch.
 
 ```bash
-git clone https://github.com/lucashoeglinger/TIS3IL-Capstone-Project
-cd TIS3IL-Capstone-Project
-
-# Install dependencies
-uv sync --frozen
+git clone https://github.com/lucashoeglinger/TIS3-CapstoneProject
+cd TIS3-CapstoneProject
+uv sync --locked
+uv run --locked pytest tests/ -v
 ```
 
-### 2. Configuration
-Adjust data paths, feature parameters, and model toggles in `misc/configs.yaml`.
-
-### 3. Run the Pipeline
-Execute the main entry point to run the data checks, feature generation, model training, and ensembling:
+The data is already in the repository, so the model can be run right away. To refresh the data and run everything step by step, from the repository root:
 
 ```bash
-python src/pipeline.py --config misc/configs.yaml
+# 1. download and merge (needs internet)
+uv run --locked python utils/load_kienstock.py build
+
+# 2. clean and build features
+uv run --locked python utils/process_kienstock.py build \
+    --raw data/clean/kienstock_daily.parquet --out data/processed
+
+# 3. anomaly detection
+uv run --locked python utils/anomaly_autoencoder.py
+
+# 4. backtests
+uv run --locked python -m models.statistical backtest --years 2017 2026
+uv run --locked python models/classical_ml.py backtest --years 2017 2026
 ```
 
----
+The neural models need Hugging Face access and are best run on a GPU, see
+[models/README.md](models/README.md). For the real forecast on 31 December, follow
+[docs/submission_runbook.md](docs/submission_runbook.md).
 
-## Team Worksplit & Ownership
+`src/pipeline.py` does not yet run end to end, see [docs/known_issues.md](docs/known_issues.md).
 
-To ensure smooth collaboration, responsibilities across our 4-person team are allocated as follows:
+## Data sources
 
-| Team Member | Core Focus & Responsibilities | Assigned Repository Scope |
+| Source | Used for |
+| :--- | :--- |
+| [eHYD](https://ehyd.gv.at) | official level and flow history up to the end of 2023 |
+| [DanubeAlert API](https://danubealert.com) | daily water level from 2024 |
+| [NOE water level service](https://www.noel.gv.at/wasserstand/) | daily flow from 2024 (unchecked raw data) |
+| [pegel_aktuell (data.gv.at)](https://www.data.gv.at/datasets/6a67faa7-3ad7-4faf-91e9-17a518d10685) | current readings, collected as snapshots |
+
+Weather comes from four stations (Kienstock, Innsbruck, Bad Ischl, Liezen) through the
+`smn_weather_prediction` package from an earlier course project.
+
+## Team
+
+| Member | Focus | Main files |
 | :--- | :--- | :--- |
-| **Lucas Höglinger** | Neural Models (LSTM), Meta-Learner / Stacking Layer, Configuration Management, Git Setup, Dev/MLOps Pipeline, Software Architecture| `models/neural.py`, `models/meta_learner.py`, `misc/configs.yaml`, repository infrastructure, `misc/architecturediagramm.png`, `src/pipeline.py`|
-| **Moritz Aichinger** | Classical Machine Learning (LightGBm / XGBoost) & Data Visualizations |`models/classical_ml.py` `misc/notebooks/`, evaluation charts |
-| **Daniel Sander Gassner** | Statistical Modles (Statsmodels, decomposition, ARIMA, SARIMAX) & Project Slide Deck | `models/statistical.py`, `misc/docs/` (slide deck) |
-| **Levente Lázló Pocsay** | Anomaly Detection, Data Cleaning Routines & Feature Engineering | `utils/altx.py`, `utils/data_cleaning.py`, `src/features.py`, `src/ingestion.py` |
+| **Lucas Höglinger** | Neural models, meta-learner, configuration, Git, MLOps, software architecture | `models/neural.py`, `models/neural_backtest.py`, `models/meta_learner.py`, `src/pipeline.py`, `misc/configs.yaml` |
+| **Moritz Aichinger** | Classical machine learning, data visualisation | `models/classical_ml.py`, `utils/viz.py` |
+| **Daniel Sander Gassner** | Statistical models, project slide deck | `models/statistical.py` |
+| **Levente László Pocsay** | Anomaly detection, data cleaning, feature engineering | `utils/load_kienstock.py`, `utils/process_kienstock.py`, `utils/anomaly_autoencoder.py` |
 
-## 📄 License
-Distributed under the MIT License. See `LICENSE` for more information.
+## AI use
+
+This project was completed with the use of different LLM models, using mostly Google Gemini and Claude 5.5/5.6 models. These models have helped with keeping some sanity for January, in order to survive this semester.
+
+
+## License
+
+See [LICENSE](LICENSE) (GNU General Public License v3). To cite the project, see
+[CITATION.cff](CITATION.cff).

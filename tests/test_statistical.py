@@ -1,4 +1,14 @@
-"""Checks for issue #10, including the fixed-origin January forecast."""
+"""Checks for models/statistical.py (issue #10), including the fixed-origin January forecast.
+
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_statistical.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import json
 
 import numpy as np
@@ -9,6 +19,9 @@ from models import classical_ml as cm
 from models import statistical as stat
 
 
+# ----------------------------------------------------------------------------
+# Fixtures
+# ----------------------------------------------------------------------------
 @pytest.fixture
 def clean():
     dates = pd.date_range("2018-01-01", "2024-01-31")
@@ -17,6 +30,9 @@ def clean():
     return pd.DataFrame({"level_cm": level, "provisional": False, "level_imputed": False}, index=dates)
 
 
+# ----------------------------------------------------------------------------
+# Leakage, selection and refresh checks
+# ----------------------------------------------------------------------------
 def test_no_future_information_and_january_format(clean, tmp_path):
     cases = cm.forecast_cases(cm.run_cases(clean, [2024]))
     issue = pd.Timestamp("2023-12-30")

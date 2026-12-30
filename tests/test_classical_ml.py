@@ -1,4 +1,15 @@
-"""Leakage, guard and format checks for models/classical_ml.py (fast: one fold, LightGBM only)."""
+"""Leakage, guard and format checks for models/classical_ml.py (one fold, LightGBM only).
+Needs the files in data/processed/.
+
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_classical_ml.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import pandas as pd
 import pytest
 
@@ -6,6 +17,9 @@ from models import classical_ml as cm
 from utils import viz
 
 
+# ----------------------------------------------------------------------------
+# Fixtures
+# ----------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def data():
     return viz.load_processed()
@@ -18,6 +32,9 @@ def fold(data):
     return issue, feat, clim
 
 
+# ----------------------------------------------------------------------------
+# Features and leakage
+# ----------------------------------------------------------------------------
 def test_issue_date_is_30_december():
     assert viz.issue_dates([2027])[2027] == pd.Timestamp("2026-12-30")
 
@@ -72,9 +89,9 @@ def test_lead_outside_training_range_is_rejected(data):
 
 def test_forecast_rows_cover_january(fold):
     issue, feat, clim = fold
-    X = cm.forecast_rows(feat, clim, issue, 2020)
-    assert len(X) == 31 and X["date"].min() == pd.Timestamp("2020-01-01")
-    assert X["h"].tolist() == list(range(2, 33))
+    x = cm.forecast_rows(feat, clim, issue, 2020)
+    assert len(x) == 31 and x["date"].min() == pd.Timestamp("2020-01-01")
+    assert x["h"].tolist() == list(range(2, 33))
 
 
 def test_predictions_match_viz_contract_and_run_check(data, fold):

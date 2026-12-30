@@ -1,33 +1,18 @@
-"""
-Tests for utils/anomaly_autoencoder.py.
-
-Description
------------
-Unit tests for the deterministic building blocks (data loading, scaling,
-windowing, per-day error assignment, flagging, event grouping) plus two
-light-weight checks of the learning part (the loss goes down on easy data,
-and an injected spike ends up with a high anomaly score end to end).
-
-The exact numbers of a trained network are deliberately not tested, because
-they depend on the platform and the PyTorch version.
+"""Unit tests for utils/anomaly_autoencoder.py: the deterministic building blocks (loading,
+scaling, windowing, per-day errors, flagging, event grouping) plus two light checks of
+the learning part. Exact numbers of a trained network are deliberately not tested.
 
 Usage
 -----
-    # Install pytest (once)
-    uv add --dev pytest
+From the repository root::
 
-    # Run all tests from the project root (so that `utils` is importable)
-    uv run python -m pytest tests/ -v
-
-    # Run a single test
-    uv run python -m pytest tests/test_anomaly_autoencoder.py::test_make_windows_skips_nan_windows -v
-
-    # Skip the slower training tests
-    uv run python -m pytest tests/ -v -k "not train and not end_to_end"
+    uv run --locked pytest tests/test_anomaly_autoencoder.py -v
 """
-
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import matplotlib
 
 matplotlib.use("Agg")

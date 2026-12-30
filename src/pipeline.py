@@ -1,3 +1,22 @@
+"""Pipeline entry point: load -> preprocess -> (optional) neural models, driven by a YAML file.
+
+Usage
+-----
+The script resolves the repository root two levels above the current folder, so run
+it from ``misc/notebooks``:
+
+    cd misc/notebooks
+    PYTHONPATH=../.. uv run --locked python ../../src/pipeline.py --config ../configs.yaml
+    PYTHONPATH=../.. uv run --locked python ../../src/pipeline.py --config ../configs.yaml --load-cmd snapshot
+
+Known issue: the end-to-end run currently stops at the preprocessing step, because it
+expects ``kienstock_raw.parquet`` while the loader writes
+``data/clean/kienstock_daily.parquet``. See ``docs/known_issues.md``. Until that is
+fixed, run the scripts one by one as described in the root README.
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import argparse
 import os
 import re
@@ -10,6 +29,10 @@ from models.neural import main as neural_main
 
 import yaml
 
+
+# ----------------------------------------------------------------------------
+# Configuration loading
+# ----------------------------------------------------------------------------
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+)(?::([^}]*))?\}")
 
 
@@ -72,6 +95,9 @@ def build_neural_config(cfg: dict[str, Any], data_dir: Path, output_dir: Path):
     )
 
 
+# ----------------------------------------------------------------------------
+# Pipeline steps
+# ----------------------------------------------------------------------------
 def run_step(cmd: list[str], step_name: str) -> None:
     print(f"\n=== [{step_name}] ===")
     print(" ".join(str(x) for x in cmd))
@@ -133,5 +159,8 @@ def main() -> None:
         print("\n=== [NEURAL] skipped (disabled in config) ===")
 
 
+# ----------------------------------------------------------------------------
+# Entry point
+# ----------------------------------------------------------------------------
 if __name__ == "__main__":
     main()

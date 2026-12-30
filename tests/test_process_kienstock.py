@@ -1,10 +1,17 @@
-"""Tests for process_kienstock.py.
+"""Tests for utils/process_kienstock.py. Most use tiny hand-made series where the answer can be
+worked out by eye; the larger ones use a synthetic river (yearly cycle plus noise).
 
-Most tests use tiny hand-made series where the right answer can be worked out by eye.
-The few larger ones use a synthetic "river": a smooth yearly cycle plus noise.
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_process_kienstock.py -v
 """
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import json
 import sys
 
@@ -16,7 +23,7 @@ import utils.process_kienstock as pk
 
 
 # ----------------------------------------------------------------------------
-# Helpers / fixtures
+# Helpers and fixtures
 # ----------------------------------------------------------------------------
 def mk(
     levels,
@@ -251,7 +258,7 @@ def test_clean_starts_calendar_at_data_start_even_if_first_raw_row_is_later():
 
 
 # ----------------------------------------------------------------------------
-# day-of-year axis and climatology
+# Day-of-year axis and climatology
 # ----------------------------------------------------------------------------
 @pytest.mark.parametrize("year", [2023, 2024])           # non-leap and leap
 def test_doy365_one_march_is_always_bin_60(year):
@@ -388,7 +395,7 @@ def test_add_features_uses_no_future_information(flat_clim):
 
 
 # ----------------------------------------------------------------------------
-# write_parquet + the whole pipeline
+# write_parquet and the whole pipeline
 # ----------------------------------------------------------------------------
 def test_write_parquet_leaves_no_tmp_file(tmp_path):
     path = tmp_path / "x.parquet"

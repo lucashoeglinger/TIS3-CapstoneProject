@@ -1,19 +1,35 @@
 #!/usr/bin/env python3
-"""Kienstock (HZB 207357): one daily dataset from three sources, stored as Parquet.
+"""Kienstock (HZB 207357): one daily dataset from four sources, stored as Parquet.
 
-Sources (priority order when several have a value for the same day):
-  1. eHYD CSV              official history, up to the end of 2023 (water level AND flow)
-  2. DanubeAlert API       daily water level 2024 -> today (the API has no flow)
-  3. NOE CSV               daily mean flow 2002 -> yesterday (unchecked raw data), used for 2024 -> today
-  4. OGC API pegel_aktuell ONE current reading per call (no history!), so we collect
-                           snapshots ourselves and average them per day
+Usage
+-----
+From the repository root (needs internet access):
 
-Usage:
-    python load_kienstock.py snapshot   # store one current reading (cron: every 15-60 min)
-    python load_kienstock.py build      # snapshot + refresh all sources + rebuild daily Parquet
+    uv run --locked python utils/load_kienstock.py build      # refresh all sources, rebuild the daily file
+    uv run --locked python utils/load_kienstock.py snapshot   # store one current reading (cron: every 15-60 min)
+
+Without an argument the script runs ``build``.
+
+Sources (priority order when several have a value for the same day)
+------------------------------------------------------------------
+1. eHYD CSV               official history up to the end of 2023 (water level and flow)
+2. DanubeAlert API        daily water level 2024 -> today (the API has no flow)
+3. NOE CSV                daily mean flow 2002 -> yesterday (unchecked raw data), used for 2024 -> today
+4. OGC API pegel_aktuell  one current reading per call (no history), so snapshots are
+                          collected here and averaged per day
+
+Output
+------
+``data/clean/kienstock_daily.parquet`` (columns level_cm, level_cm_src, flow_m3s,
+flow_m3s_src, provisional) and ``data/clean/snapshots.parquet`` (append-only).
+Raw downloads are kept in ``data/raw/``. The eHYD files are cached there; delete
+them to force a new download.
 """
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import io
 import re
 import sys
@@ -26,6 +42,7 @@ import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+
 
 # ----------------------------------------------------------------------------
 # Configuration
@@ -362,6 +379,9 @@ def load_dataset() -> pd.DataFrame:
     return pd.read_parquet(DAILY)
 
 
+# ----------------------------------------------------------------------------
+# Entry point
+# ----------------------------------------------------------------------------
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "build"
     {"snapshot": collect_snapshot, "build": build}[cmd]()

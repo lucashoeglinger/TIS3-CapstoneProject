@@ -1,25 +1,36 @@
-"""Classical ML forecasts for the January water level at Kienstock (issue #4).
+r"""Classical ML forecasts for the January water level at Kienstock (issue #4).
 
-Models: Random Forest, XGBoost, LightGBM, SVM (SVR) and Ridge.
+Usage
+-----
+From the repository root::
 
-Every model predicts the change from the level on the start date:
-level(t + h) - level(t), with the lead h as a feature, so one model gives all 31 January
-days. The real forecast starts on 30 Dec (submission on 31 Dec), so 1 Jan is 2 days ahead.
-Features and the seasonal normal only use data up to the start date.
-Experiments and results: misc/notebooks/classical_ml_experiments.ipynb
+    uv run --locked python models/classical_ml.py backtest --years 2007 2016     # validation
+    uv run --locked python models/classical_ml.py backtest --years 2017 2026     # test
+    uv run --locked python models/classical_ml.py backtest --origins winter --years 2000 2016 \
+        --models LightGBM XGBoost Ridge
+    uv run --locked python models/classical_ml.py forecast                       # on 31 Dec 2026
+    uv run --locked python models/classical_ml.py forecast --year 2026           # practice run
+    uv run --locked python models/classical_ml.py forecast --issue-date 2026-12-29   # late data feed
+    uv run --locked python models/classical_ml.py --help
 
-Usage (from the repository root)::
+Each command writes a new folder in data/predictions/ with predictions.parquet,
+scores.csv (backtests), run.json and, for the forecast, january.csv (date, level_cm).
 
-    uv run models/classical_ml.py backtest --years 2007 2016                    # validation
-    uv run models/classical_ml.py backtest --years 2017 2026                    # test
-    uv run models/classical_ml.py backtest --origins winter --years 2000 2016 --models LightGBM XGBoost Ridge
-    uv run models/classical_ml.py forecast                                      # on 31 Dec 2026
+Description
+-----------
+Models: Random Forest, XGBoost, LightGBM, SVM (SVR) and Ridge. Every model predicts
+the change from the level on the start date, level(t + h) - level(t), with the lead h
+as a feature, so one model gives all 31 January days. The real forecast starts on
+30 Dec (submission on 31 Dec), so 1 Jan is 2 days ahead. Features and the seasonal
+normal only use data up to the start date.
 
-Each command writes a new folder in data/predictions/ with predictions.parquet, scores.csv
-(backtests), run.json and, for the forecast, january.csv (date, level_cm).
+Experiments and results: misc/notebooks/06_classical_ml.ipynb
 """
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import argparse
 import json
 import subprocess
@@ -30,6 +41,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -314,7 +329,7 @@ def all_baselines(clean: pd.DataFrame, issues, window: int = 30, phi: float = DA
 
 
 # ----------------------------------------------------------------------------
-# Fit / predict
+# Fit and predict
 # ----------------------------------------------------------------------------
 def _fit(train: pd.DataFrame, cols: list[str], models: list[str]) -> dict:
     train = train.dropna(subset=cols)
@@ -327,14 +342,14 @@ def _fit(train: pd.DataFrame, cols: list[str], models: list[str]) -> dict:
     return fitted
 
 
-def _predict(fitted: dict, X_new: pd.DataFrame, cols: list[str], year: int) -> pd.DataFrame:
+def _predict(fitted: dict, x_new: pd.DataFrame, cols: list[str], year: int) -> pd.DataFrame:
     out = []
     for name, model in fitted.items():
-        change = model.predict(X_new[cols])
+        change = model.predict(x_new[cols])
         out.append(pd.DataFrame({
-            "date": X_new["date"].to_numpy(), "issue_date": X_new["issue_date"].to_numpy(),
+            "date": x_new["date"].to_numpy(), "issue_date": x_new["issue_date"].to_numpy(),
             "target_year": year, "model": name, "model_class": MODEL_CLASS,
-            "y_pred": X_new["level_cm"].to_numpy() + change,    # forecast = today's level + change
+            "y_pred": x_new["level_cm"].to_numpy() + change,    # forecast = today's level + change
         }))
     return pd.concat(out, ignore_index=True)
 
@@ -356,9 +371,9 @@ def fit_winter(clean: pd.DataFrame, year: int, models: list[str] = MODEL_NAMES,
     """Winter backtest fold: train once on data up to 1 Nov (year-1), then forecast from every
     origin in ``winter_cases`` with the leads of the real task (2-32 days)."""
     cols = FEATURES if features is None else features
-    train, X_new = winter_tables(clean, year, weather)
+    train, x_new = winter_tables(clean, year, weather)
     fitted = _fit(train, cols, models)
-    return _predict(fitted, X_new, cols, year)
+    return _predict(fitted, x_new, cols, year)
 
 
 def winter_tables(clean: pd.DataFrame, year: int,
@@ -492,7 +507,7 @@ def write_january_csv(preds: pd.DataFrame, selected: str, path: Path, year: int 
 
 
 # ----------------------------------------------------------------------------
-# CLI
+# Command line
 # ----------------------------------------------------------------------------
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

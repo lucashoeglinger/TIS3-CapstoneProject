@@ -1,9 +1,29 @@
-"""Rolling-window river level forecasting: Chronos-3 vs. NeuralForecast models.
+"""Rolling-window river level forecasting: Chronos-3 versus NeuralForecast models.
 
-Every prediction returned by this module is a water level in cm, indexed by forecast date.
-Weather features, level derivatives, and autoencoder anomaly scores are strictly treated as
-historical (past-only) covariates to prevent leakage.
+Usage
+-----
+The default paths are relative (``../data/...``), so run it from a folder one level
+below the repository root, for example ``misc/``::
+
+    cd misc
+    PYTHONPATH=.. uv run --locked python -m models.neural
+
+Needs access to Hugging Face for ``amazon/chronos-3-large`` (``HF_TOKEN`` in ``.env``,
+see ``.env.example``) and, in practice, a CUDA GPU. Also needs
+``data/processed/weather.parquet`` and ``kienstock_anomalies.parquet``.
+Results are written to ``data/outputs/``.
+
+Experiments and results: misc/notebooks/04-neural-models.ipynb
+
+Description
+-----------
+Every prediction is a water level in cm, indexed by forecast date. Weather features,
+level derivatives and autoencoder scores are treated strictly as historical
+(past-only) covariates to prevent leakage.
 """
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 from dataclasses import dataclass, field, replace
 import gc
 import logging
@@ -23,12 +43,20 @@ import torch
 
 from utils.scoring import evaluate_with_and_without_anomalies, load_anomaly_dates
 
+
+# ----------------------------------------------------------------------------
+# Environment and logging
+# ----------------------------------------------------------------------------
 load_dotenv()
 token = os.environ.get("HF_TOKEN")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger(__name__)
 
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 CALENDAR = ["doy_sin", "doy_cos"]
 RAW_WEATHER_NUM = ["tavg", "tmin", "tmax", "prcp", "snow", "wspd"]
 ROLLING_WEATHER_NUM = ["prcp_3d", "prcp_7d", "prcp_30d", "tavg_7d", "melt_proxy"]
@@ -137,6 +165,9 @@ class DatasetMetadata:
     weather_stds: dict[str, float]
 
 
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
 def _use_cuda(cfg: Config) -> bool:
     return cfg.device.startswith("cuda") and torch.cuda.is_available()
 
@@ -255,6 +286,9 @@ def _build_temp_forecast_col(
     return np.nan_to_num(((aligned - m) / std).to_numpy(), nan=0.0)
 
 
+# ----------------------------------------------------------------------------
+# Data loading and splitting
+# ----------------------------------------------------------------------------
 def _compute_climatology(df: pd.DataFrame, train_end: int, clim_window_years: int | None) -> pd.Series:
     """Leak-free seasonal climatology."""
     doy = df["ds"].dt.dayofyear
@@ -386,6 +420,9 @@ def load_and_split_data(cfg: Config):
     return df.iloc[:train_end].copy(), df.iloc[train_end:val_end].copy(), df.iloc[val_end:].copy(), meta
 
 
+# ----------------------------------------------------------------------------
+# Chronos-3
+# ----------------------------------------------------------------------------
 def _cutoff_positions(full_df: pd.DataFrame, test_df: pd.DataFrame, cfg: Config) -> list[int]:
     n_windows = (len(test_df) - cfg.horizon) // cfg.step_size + 1
     last = len(full_df) - cfg.horizon
@@ -473,6 +510,9 @@ def run_chronos(train_df, val_df, test_df, cfg: Config, meta: DatasetMetadata) -
     return pred.sort_values("ds").reset_index(drop=True)
 
 
+# ----------------------------------------------------------------------------
+# NeuralForecast models
+# ----------------------------------------------------------------------------
 class LastValueNorm(TemporalNorm):
     """Shifts the target of each input window by its latest observed value."""
 
@@ -587,6 +627,9 @@ def run_neuralforecast(train_df, val_df, test_df, cfg: Config, meta: DatasetMeta
     return merged.sort_values("ds").reset_index(drop=True), list(cfg.nf_models)
 
 
+# ----------------------------------------------------------------------------
+# Ensemble and evaluation
+# ----------------------------------------------------------------------------
 def collect_predictions(full_df, pred_c3, pred_nf, nf_model_names, cfg: Config, meta: DatasetMetadata) -> pd.DataFrame:
     lookup = full_df.set_index("ds")
     out = pred_nf.set_index("ds")[["cutoff", *nf_model_names]].copy()
@@ -674,6 +717,9 @@ def compare_target_modes(train_df, val_df, cfg: Config, meta: DatasetMetadata, m
     return result.pivot(index=["model", "target_mode"], columns="horizon_days", values="skill_vs_naive")
 
 
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
 def main(cfg: Config = Config()):
     train_df, val_df, test_df, meta = load_and_split_data(cfg)
     full_df = pd.concat([train_df, val_df, test_df], ignore_index=True)

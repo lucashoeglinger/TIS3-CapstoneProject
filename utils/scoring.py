@@ -1,9 +1,25 @@
+"""Forecast metrics for the Kienstock water level: error, percentage, hydrological
+efficiency (NSE, KGE), skill scores, event detection and summary reports.
+
+Usage
+-----
+This file is a library module: it is imported, not run. From the repository root::
+
+    uv sync --locked
+    uv run --locked pytest tests/test_scoring.py -v
+"""
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import numpy as np
 import pandas as pd
 
 
+# ----------------------------------------------------------------------------
+# Helpers
+# ----------------------------------------------------------------------------
 def _valid_pair(y_true: pd.Series, y_pred: pd.Series) -> tuple[pd.Series, pd.Series]:
     """Align two Series on their index and drop rows where either value is NaN or inf."""
     yt, yp = y_true.align(y_pred, join="inner")
@@ -14,7 +30,7 @@ def _valid_pair(y_true: pd.Series, y_pred: pd.Series) -> tuple[pd.Series, pd.Ser
 
 
 # ----------------------------------------------------------------------------
-# Core Error & Percentage Metrics
+# Core error and percentage metrics
 # ----------------------------------------------------------------------------
 def mae(y_true: pd.Series, y_pred: pd.Series) -> float:
     """Mean Absolute Error (cm). Primary symmetric scale error."""
@@ -75,7 +91,7 @@ def smape(y_true: pd.Series, y_pred: pd.Series) -> float:
 
 
 # ----------------------------------------------------------------------------
-# Hydrological Efficiency Metrics
+# Hydrological efficiency metrics
 # ----------------------------------------------------------------------------
 def nse(y_true: pd.Series, y_pred: pd.Series) -> float:
     """Nash-Sutcliffe Efficiency (NSE).
@@ -132,7 +148,7 @@ def kge(y_true: pd.Series, y_pred: pd.Series) -> float:
 
 
 # ----------------------------------------------------------------------------
-# Domain-Specific Hydrological & Kienstock Scoring
+# Domain-specific and Kienstock scoring
 # ----------------------------------------------------------------------------
 def skill_score(
     y_true: pd.Series,
@@ -226,7 +242,7 @@ def flood_peak_error(y_true: pd.Series, y_pred: pd.Series) -> dict[str, float]:
 
 
 # ----------------------------------------------------------------------------
-# Summary Reports (Overall, Flow Regimes, and Lead-Time / Horizon)
+# Summary reports (overall, flow regimes, lead time)
 # ----------------------------------------------------------------------------
 def evaluate_forecast(
     y_true: pd.Series,

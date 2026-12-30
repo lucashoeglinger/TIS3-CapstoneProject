@@ -1,3 +1,14 @@
+"""Tests for src/pipeline.py and the building blocks of models/neural.py.
+
+Usage
+-----
+From the repository root::
+
+    uv run --locked pytest tests/test_pipeline.py -v
+"""
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -17,9 +28,9 @@ from models.neural import (
 )
 
 
-# ---------------------------------------------------------------------------
-# 1. Config parsing & env-var expansion
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Config parsing and env-var expansion
+# ----------------------------------------------------------------------------
 def test_load_config_expands_env_vars_and_defaults(tmp_path: Path, monkeypatch):
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text(
@@ -47,9 +58,9 @@ models:
     assert cfg["models"]["neural"]["optional"] == ""
 
 
-# ---------------------------------------------------------------------------
-# 2. Frozen Config mapping
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Frozen Config mapping
+# ----------------------------------------------------------------------------
 def test_build_neural_config_coerces_types_and_paths(tmp_path: Path):
     data_dir = tmp_path / "data"
     out_dir = tmp_path / "out"
@@ -88,9 +99,9 @@ def test_build_neural_config_coerces_types_and_paths(tmp_path: Path):
     assert c.learning_rate == pytest.approx(5e-4)
 
 
-# ---------------------------------------------------------------------------
-# 3. Data splitting & no-leakage climatology
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Data splitting and leakage-free climatology
+# ----------------------------------------------------------------------------
 def _make_daily_parquet(
     path: Path,
     weather_path: Path,
@@ -148,9 +159,9 @@ def test_load_and_split_data_no_overlap_and_no_future_leakage(tmp_path: Path):
     pd.testing.assert_series_equal(train1["clim"], train2["clim"])
 
 
-# ---------------------------------------------------------------------------
-# 4. Window anchoring
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Window anchoring
+# ----------------------------------------------------------------------------
 def test_cutoff_positions_expected_count_and_bounds():
     full_df = pd.DataFrame({"ds": pd.date_range("2020-01-01", periods=200, freq="D")})
     test_df = full_df.iloc[110:].copy()  # 90 days
@@ -163,9 +174,9 @@ def test_cutoff_positions_expected_count_and_bounds():
     assert all(p + cfg.horizon <= len(full_df) for p in positions)
 
 
-# ---------------------------------------------------------------------------
-# 5. Custom PyTorch logic (LastValueNorm & damped persistence hook)
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Custom PyTorch logic
+# ----------------------------------------------------------------------------
 def test_last_value_norm_shifts_target_only_and_inverts():
     norm = LastValueNorm()
     # [windows=1, time=4, channels=2, series=1]
@@ -219,9 +230,9 @@ def test_damped_persistence_hook_adds_phi_decay():
     assert torch.allclose(out, expected)
 
 
-# ---------------------------------------------------------------------------
-# 6. Prediction collection & evaluation metrics
-# ---------------------------------------------------------------------------
+# ----------------------------------------------------------------------------
+# Prediction collection and evaluation metrics
+# ----------------------------------------------------------------------------
 def test_collect_predictions_raises_on_misaligned_cutoffs():
     dates = pd.date_range("2022-01-01", periods=10, freq="D")
     full_df = pd.DataFrame(

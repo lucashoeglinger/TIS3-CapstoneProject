@@ -1,8 +1,27 @@
 """Evaluation and plotting library for the Kienstock forecasts (issue #5 "Evaluations").
 
-Every plot function returns a matplotlib Figure and accepts ``ax=`` to draw into an
-existing axes. Call ``viz.set_style()`` once in a notebook for the project look.
+Usage
+-----
+This file is a library module: it is imported, not run. From the repository root::
 
+    uv sync --locked
+    uv run --locked pytest tests/test_viz.py -v
+
+Demo notebook: ``misc/notebooks/viz_demo.ipynb``. In Python::
+
+    from utils import viz
+    data = viz.load_processed()
+    issues = viz.issue_dates(range(2017, 2027))            # 30 Dec of the year before
+    preds = pd.concat([my_predictions, viz.baseline_predictions(data["clean"], issues)])
+    preds = viz.add_truth(preds, data["clean"])
+    scores = viz.score_models(preds)
+    viz.plot_leaderboard(scores)
+
+Every plot function returns a matplotlib Figure and accepts ``ax=``. Call
+``viz.set_style()`` once in a notebook for the project look.
+
+Predictions table
+-----------------
 All models hand in their forecasts in the same long table (one row per model and day):
 
     date         the forecast day (e.g. 2027-01-01 .. 2027-01-31)
@@ -12,25 +31,18 @@ All models hand in their forecasts in the same long table (one row per model and
     y_pred       predicted level in cm
     target_year  optional, the January the forecast belongs to (default: year of `date`)
 
-Rules for a fair comparison:
-
+Rules for a fair comparison
+---------------------------
 * the lead time is counted from ``issue_date`` (1 Jan from a 30 Dec issue = 2 days)
 * the climatology and persistence baselines only use data observed by the issue date
-* only really observed days are scored (interpolated / provisional days are skipped)
-* every model is scored on the same cases: the same (issue_date, date) pairs
-
-Typical use::
-
-    from utils import viz
-    data = viz.load_processed()
-    issues = viz.issue_dates(range(2017, 2027))            # 30 Dec of the year before
-    preds = pd.concat([my_predictions, viz.baseline_predictions(data["clean"], issues)])
-    preds = viz.add_truth(preds, data["clean"])
-    scores = viz.score_models(preds)
-    viz.plot_leaderboard(scores)
+* only really observed days are scored (interpolated and provisional days are skipped)
+* every model is scored on the same (issue_date, date) pairs
 """
 from __future__ import annotations
 
+# ----------------------------------------------------------------------------
+# Imports
+# ----------------------------------------------------------------------------
 import warnings
 from pathlib import Path
 
@@ -42,6 +54,10 @@ import pandas as pd
 from utils import process_kienstock as prep
 from utils import scoring
 
+
+# ----------------------------------------------------------------------------
+# Configuration
+# ----------------------------------------------------------------------------
 ROOT = Path(__file__).resolve().parent.parent
 PROCESSED = ROOT / "data" / "processed"
 
@@ -50,8 +66,9 @@ ISSUE_MONTH_DAY = (12, 30)        # forecast origin: 30 Dec (submission on 31 De
 
 _doy365 = prep._doy365
 
+
 # ----------------------------------------------------------------------------
-# Style: one colour per model class, so a class keeps its colour in every chart
+# Style: one colour per model class
 # ----------------------------------------------------------------------------
 MODEL_CLASSES = ["baseline", "statistical", "classical_ml", "neural", "meta_learner"]
 CLASS_COLORS = {"baseline": "#8c8c8c", "statistical": "#257de0", "classical_ml": "#f47230",
