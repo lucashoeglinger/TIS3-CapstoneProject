@@ -40,7 +40,9 @@ class Forecaster:
         raise NotImplementedError
 
 
-# ---------------- foundation ----------------
+# ----------------------------------------------------------------------------
+# Foundation
+# ----------------------------------------------------------------------------
 @register("chronos")
 class Chronos(Forecaster):
     def predict(self, ctx):
@@ -70,7 +72,9 @@ class Chronos(Forecaster):
         return pred.sort_values("ds")[[str(q) for q in cfg.quantiles]].to_numpy(float)
 
 
-# ---------------- statistical ----------------
+# ----------------------------------------------------------------------------
+# Statistical
+# ----------------------------------------------------------------------------
 @register("sarimax")
 class Sarimax(Forecaster):
     order = (2, 1, 2)
@@ -87,7 +91,9 @@ class Sarimax(Forecaster):
         return mean[:, None] + se[:, None] * norm.ppf(self.cfg.quantiles)[None, :]
 
 
-# ---------------- shared windowing for ML / neural ----------------
+# ----------------------------------------------------------------------------
+# Shared windowing for ML / neural
+# ----------------------------------------------------------------------------
 def _clean(df):
     return df["level"].astype(float).ffill().to_numpy()
 
@@ -105,7 +111,9 @@ def _windows(y, lags, horizon):
     return np.array(X, np.float32), np.array(Y, np.float32)
 
 
-# ---------------- machine learning ----------------
+# ----------------------------------------------------------------------------
+# Machine learning
+# ----------------------------------------------------------------------------
 @register("gbm")
 class GradientBoosting(Forecaster):
     lags = 30
@@ -130,7 +138,9 @@ class GradientBoosting(Forecaster):
         return y[-1] + np.column_stack([m.predict(X) for m in self.models])
 
 
-# ---------------- neural ----------------
+# ----------------------------------------------------------------------------
+# Neural
+# ----------------------------------------------------------------------------
 @register("mlp")
 class MLP(Forecaster):
     lags = 60
@@ -170,7 +180,9 @@ class MLP(Forecaster):
         return y[-1] + out * self.scale
 
 
-# ---------------- runner ----------------
+# ----------------------------------------------------------------------------
+# Runner
+# ----------------------------------------------------------------------------
 def run_final(train_df, val_df, test_df, cfg, meta, model: str = "chronos") -> pd.DataFrame:
     if model not in REGISTRY:
         raise ValueError(f"Unknown model {model!r}. Choose from: {list(REGISTRY)}")

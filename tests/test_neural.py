@@ -28,7 +28,9 @@ def frame(n):
                          "clim": np.zeros(n)})
 
 
-# ---------- data preparation ----------
+# ----------------------------------------------------------------------------
+# Data preparation
+# ----------------------------------------------------------------------------
 def test_split_is_ordered_and_complete(tmp_path):
     train, val, test, _ = nm.load_and_split_data(make_cfg(tmp_path, series(1000)))
     assert len(train) == 700 and len(train) + len(val) + len(test) == 1000
@@ -95,7 +97,9 @@ def test_temp_blocks_line_up_when_step_differs(monkeypatch):
     assert set(cutoffs) <= set(starts)
 
 
-# ---------- Chronos windows ----------
+# ----------------------------------------------------------------------------
+# Chronos windows
+# ----------------------------------------------------------------------------
 def test_chronos_windows_only_see_the_past(monkeypatch):
     class FakePipeline:
         @classmethod
@@ -118,7 +122,9 @@ def test_chronos_windows_only_see_the_past(monkeypatch):
     assert pred["ds"].max() == df["ds"].max()
 
 
-# ---------- scoring ----------
+# ----------------------------------------------------------------------------
+# Scoring
+# ----------------------------------------------------------------------------
 def test_baselines_and_ensemble():
     df = frame(40)
     ds, cutoff = df["ds"].iloc[10:13], df["ds"].iloc[9]
@@ -138,7 +144,9 @@ def test_horizon_scores():
     assert (row["n"], row["mae"], row["skill_vs_naive"]) == (1, 2.0, 0.5)
 
 
-# ---------- torch pieces ----------
+# ----------------------------------------------------------------------------
+# Torch pieces
+# ----------------------------------------------------------------------------
 @needs_torch
 def test_last_value_norm_uses_last_observed_value():
     x = torch.tensor([[[1.0], [2.0], [5.0], [9.0]]])
