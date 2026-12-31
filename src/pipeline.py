@@ -6,7 +6,7 @@ Usage, from the repository root::
     uv run --locked python src/pipeline.py --config misc/configs.yaml --load-cmd snapshot
     uv run --locked python src/pipeline.py --config misc/configs.yaml --skip-data
 
-Relative paths in the YAML file are resolved against the current folder.
+Relative paths in the YAML file are resolved against the folder of that file.
 
 YAML section for the final forecast::
 
@@ -73,7 +73,7 @@ def build_neural_config(cfg: dict[str, Any], data_dir: Path, output_dir: Path):
 
     return Config(
         data_path=data_dir / paths_cfg["clean_parquet"],
-        weather_path=data_dir / paths_cfg.get("weather_parquet", "weather.parquet"),
+        weather_path=data_dir / paths_cfg.get("weather_parquet", "processed/weather.parquet"),
         out_path=output_dir / paths_cfg["summary_csv"],
         horizon_out_path=output_dir / paths_cfg["horizons_csv"],
         anomaly_path=data_dir / paths_cfg["anomaly_parquet"],
@@ -128,9 +128,9 @@ def run_final_step(cfg, processed_dir: Path, output_dir: Path) -> None:
 
     final = cfg["final"]
     year = int(final.get("year", viz.TARGET_YEAR))
-    validation = [Path(p).resolve() for p in final.get("validation", [])]
+    validation = [Path(p).resolve() for p in final.get("validation") or []]
     clean = viz.load_processed(processed_dir)["clean"]
-    neural_cfg = build_neural_config(cfg, processed_dir, output_dir)
+    neural_cfg = build_neural_config(cfg, processed_dir.parent, output_dir)
 
     preds = run_final(clean, neural_cfg, final.get("model", "auto"), year, validation)
     selected = str(preds["model"].iloc[0])
@@ -160,36 +160,37 @@ def run_final_step(cfg, processed_dir: Path, output_dir: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run hydro-forecasting pipeline")
     parser.add_argument("--config", "-c", required=True, help="Path to the YAML configuration file")
-    parser.add_argument("--load-cmd", choices=["build", "snapshot"], default="build",
+    parser.add_argument("--load-cmd", choices=["build", "snapshot"],
                         help="Command passed to load_kienstock.py")
     parser.add_argument("--skip-data", action="store_true", help="Reuse the processed data")
     args = parser.parse_args()
 
-    cfg = load_config(Path(args.config).resolve())
+    config_path = Path(args.config).resolve()
+    cfg = load_config(config_path)
+    os.chdir(config_path.parent)  # relative paths in the YAML start here
 
     data_dir = Path(cfg["project"]["data_dir"]).resolve()
     output_dir = Path(cfg["project"]["output_dir"]).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
-    processed_dir = data_dir / "processed"
+    processed_dir = data_dir / cfg["paths"].get("processed_dir", "processed")
 
     if not args.skip_data:
-        run_step([sys.executable, ROOT / "utils" / "load_kienstock.py", args.load_cmd], "LOAD")
+        run_step([sys.executable, ROOT / cfg["paths"]["load_script"],
+                  args.load_cmd or cfg.get("ingestion", {}).get("command", "build")], "LOAD")
 
-        # where the loader writes; override with paths.raw_parquet if yours differs
-        raw_parquet = Path(cfg["paths"].get("raw_parquet", ROOT / "data" / "clean" / "kienstock_daily.parquet"))
+        raw_parquet = data_dir / cfg["paths"]["raw_parquet"]
         if not raw_parquet.exists():
-            raise FileNotFoundError(f"loader output not found: {raw_parquet.resolve()}")
-        max_gap_hours = cfg.get("preprocessing", {}).get("max_gap_hours", 24)
-        max_gap_days = max(1, round(max_gap_hours / 24)) if max_gap_hours > 0 else 0
-        run_step([sys.executable, ROOT / "utils" / "process_kienstock.py", "build",
-                  "--raw", raw_parquet.resolve(), "--out", processed_dir,
+            raise FileNotFoundError(f"loader output not found: {raw_parquet}")
+        max_gap_days = int(cfg.get("preprocessing", {}).get("max_gap_days", 1))
+        run_step([sys.executable, ROOT / cfg["paths"]["process_script"], "build",
+                  "--raw", raw_parquet, "--out", processed_dir,
                   "--max-gap", max_gap_days], "PREPROCESS")
 
     if cfg.get("models", {}).get("neural", {}).get("enabled", False):
         print("\n=== [NEURAL] ===")
         from models.neural import main as neural_main
-        neural_main(build_neural_config(cfg, processed_dir, output_dir))
+        neural_main(build_neural_config(cfg, data_dir, output_dir))
     else:
         print("\n=== [NEURAL] skipped (disabled in config) ===")
 
