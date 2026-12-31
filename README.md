@@ -110,5 +110,5 @@ This project was completed with the use of different LLM models, using mostly Go
 
 ## License
 
-See [LICENSE](LICENSE) (GNU General Public License v3). To cite the project, see
+See [LICENSE](LICENSE) (Polyform Noncommercial). To cite the project, see
 [CITATION.cff](CITATION.cff).
