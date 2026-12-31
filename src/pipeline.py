@@ -20,7 +20,7 @@ YAML section for the final forecast::
         - data/predictions/<neural run>
 """
 # ----------------------------------------------------------------------------
-# Imports
+# 1. Imports
 # ----------------------------------------------------------------------------
 import argparse
 import json
@@ -39,7 +39,7 @@ if str(ROOT) not in sys.path:
 
 
 # ----------------------------------------------------------------------------
-# Configuration loading
+# 2. Configuration loading
 # ----------------------------------------------------------------------------
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+)(?::([^}]*))?\}")
 
@@ -107,7 +107,7 @@ def build_neural_config(cfg: dict[str, Any], data_dir: Path, output_dir: Path):
 
 
 # ----------------------------------------------------------------------------
-# Pipeline steps
+# 3. Pipeline steps
 # ----------------------------------------------------------------------------
 def run_step(cmd: list[str], step_name: str) -> None:
     print(f"\n=== [{step_name}] ===")
@@ -202,7 +202,7 @@ def main() -> None:
 
 
 # ----------------------------------------------------------------------------
-# Entry point
+# 4. Entry point
 # ----------------------------------------------------------------------------
 if __name__ == "__main__":
     main()
