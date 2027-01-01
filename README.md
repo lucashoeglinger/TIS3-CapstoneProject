@@ -1,3 +1,5 @@
+https://doi.org/10.5281/zenodo.25862144
+
 # Time Series Analysis and Forecasing for the Danube
 
 Welcome to our capstone project for course Time Series Analysis (TIS3IL) at FH OÖ Hagenberg.
